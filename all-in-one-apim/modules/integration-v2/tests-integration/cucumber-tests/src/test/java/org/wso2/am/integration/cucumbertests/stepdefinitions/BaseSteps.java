@@ -641,15 +641,24 @@ public class BaseSteps {
     }
 
     /**
-     * Stores a JSON payload in the test context.
+     * Stores a doc-string body in the test context. The body is not parsed, so it may be JSON, XML or plain text.
      *
-     * @param key Context key to store the JSON payload
-     * @param docStringJson JSON payload provided as a doc string
+     * <p>The text expression is the MINTING step {@link #iPutValueInContextAs}'s javadoc points at for a non-JSON
+     * literal: that one is an alias for an existing context key and throws on a literal, deliberately. It exists so a
+     * request body whose CONTENT TYPE is the point — an XML body, a plain-text body — is not described as JSON in
+     * the feature. A doc string rather than a quoted argument so XML needs no escaping.
+     *
+     * <p>Only {@code ${UNIQUE:...}} placeholders are resolved. {@code {{contextKey}}} placeholders are stored
+     * literally.
+     *
+     * @param key Context key to store the body under
+     * @param docStringBody The body, provided as a doc string
      */
     @When("I put the following JSON payload in context as {string}")
-    public void putJsonPayloadInContext(String key, String docStringJson)  {
+    @When("I put the following text in context as {string}")
+    public void putJsonPayloadInContext(String key, String docStringBody)  {
 
-        TestContext.set(Utils.normalizeContextKey(key), Utils.resolvePayloadPlaceholders(docStringJson));
+        TestContext.set(Utils.normalizeContextKey(key), Utils.resolvePayloadPlaceholders(docStringBody));
     }
 
     /**
@@ -665,6 +674,26 @@ public class BaseSteps {
     public void putSizedTextPayloadInContext(int sizeKb, String key) {
 
         TestContext.set(Utils.normalizeContextKey(key), "A".repeat(sizeKb * 1024));
+    }
+
+    /**
+     * Stores a filler text payload of exactly {@code sizeBytes} BYTES in the context. Sibling of
+     * {@link #putSizedTextPayloadInContext} in KB, not a replacement: the analytics {@code payload_size_limit}
+     * boundary is expressed in bytes and is a DROP rather than a truncation, so proving it needs a body one byte
+     * over and one body exactly at the limit — neither of which is expressible in whole KB. Picking the step IS
+     * the statement of which unit the scenario means.
+     *
+     * <p>ASCII filler, so the byte length equals the character length under UTF-8 (the gateway measures
+     * {@code payload.getBytes(StandardCharsets.UTF_8).length}) and a multibyte character cannot silently shift
+     * the body across the boundary.
+     *
+     * @param sizeBytes size of the payload in bytes
+     * @param key       context key to store the payload under
+     */
+    @When("I put a {int} byte text payload in context as {string}")
+    public void putSizedBytesTextPayloadInContext(int sizeBytes, String key) {
+
+        TestContext.set(Utils.normalizeContextKey(key), "A".repeat(sizeBytes));
     }
 
     /**

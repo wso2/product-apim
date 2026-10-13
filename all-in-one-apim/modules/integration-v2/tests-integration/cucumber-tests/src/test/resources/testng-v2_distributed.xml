@@ -528,7 +528,11 @@
         </classes>
     </test>
 
-    <!-- NewVersionNotificationRunner changes email delivery and tenant notification settings. -->
+    <!-- NewVersionNotificationRunner changes email delivery and tenant notification settings.
+         AnalyticsMoesifEventsRunner turns Moesif analytics on for the whole container, so the mock collector (port
+         3029) receives an event for every invocation here; its scenarios bucket events by their own trace header,
+         and break or re-rate the shared collector, so keep thread-count=1. The Moesif publisher runs in the
+         Gateway, so its overlay keys and loggers go to the Gateway. -->
     <test name="IntegrationV2-Distributed-NewVersionNotification" parallel="classes" thread-count="1">
         <parameter name="group" value="group2"/>
         <parameter name="blockLabel" value="distributed-new-version-notification"/>
@@ -538,9 +542,11 @@
         <parameter name="initProxy" value="true"/>
         <parameter name="tomlExtraOverlayPath.cp" value="src/test/resources/artifacts/configFiles/newVersionNotification/deployment.toml"/>
         <parameter name="tomlExtraOverlayPath.gateway" value="src/test/resources/artifacts/configFiles/wsProxySpecificOverCatchAll/deployment.toml"/>
+        <parameter name="serverFilesToCopy.gateway" value="src/test/resources/artifacts/configFiles/analytics/log4j2-gateway.properties::repository/conf/log4j2.properties"/>
         <classes>
             <class name="org.wso2.am.integration.cucumbertests.runners.block.NewVersionNotificationRunner"/>
             <class name="org.wso2.am.integration.cucumbertests.runners.block.GatewayWebSocketProxySpecificOverCatchAllRunner"/>
+            <class name="org.wso2.am.integration.cucumbertests.runners.block.AnalyticsMoesifEventsRunner"/>
         </classes>
     </test>
 
