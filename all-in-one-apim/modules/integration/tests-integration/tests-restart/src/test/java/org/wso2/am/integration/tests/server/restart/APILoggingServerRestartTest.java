@@ -22,6 +22,7 @@ import org.apache.http.client.HttpClient;
 import org.apache.http.client.methods.HttpGet;
 import org.apache.http.conn.ssl.AllowAllHostnameVerifier;
 import org.apache.http.impl.client.HttpClientBuilder;
+import org.apache.http.util.EntityUtils;
 import org.testng.Assert;
 import org.testng.ITestContext;
 import org.testng.annotations.BeforeClass;
@@ -39,6 +40,7 @@ import java.util.ArrayList;
 
 public class APILoggingServerRestartTest extends APIManagerLifecycleBaseTest {
 
+    private static final long THROTTLE_WINDOW_RETRY_MILLIS = 70000;
     private String apiLoggingApplicationId;
 
     @BeforeClass(alwaysRun = true)
@@ -67,7 +69,18 @@ public class APILoggingServerRestartTest extends APIManagerLifecycleBaseTest {
         HttpClient client = HttpClientBuilder.create().setHostnameVerifier(new AllowAllHostnameVerifier()).build();
         HttpGet request = new HttpGet(getAPIInvocationURLHttp(API_CONTEXT, API_VERSION));
         request.setHeader("Authorization", "Bearer " + accessToken);
+        // The earlier restart tests invoke APIs as admin while the custom policy of
+        // CustomThrottlingPolicyServerRestartTestCase (admin@carbon.super, 10 requests a minute) is active. Its
+        // throttle decision can outlive the policy's deletion until the current one-minute window ends, so retry
+        // a throttled call until the window has passed.
         org.apache.http.HttpResponse response = client.execute(request);
+        long retryUntil = System.currentTimeMillis() + THROTTLE_WINDOW_RETRY_MILLIS;
+        while (response.getStatusLine().getStatusCode() == HTTP_RESPONSE_CODE_TOO_MANY_REQUESTS
+                && System.currentTimeMillis() < retryUntil) {
+            EntityUtils.consumeQuietly(response.getEntity());
+            Thread.sleep(5000);
+            response = client.execute(request);
+        }
         Assert.assertEquals(response.getStatusLine().getStatusCode(), HTTP_RESPONSE_CODE_OK,
                 "Invocation fails for GET request");
 

@@ -26,6 +26,7 @@ import org.json.simple.JSONObject;
 import org.json.simple.parser.JSONParser;
 import org.testng.Assert;
 import org.testng.SkipException;
+import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Factory;
@@ -483,6 +484,63 @@ public class ThrottlePolicyExportImportTestCase extends APIMIntegrationBaseTest 
         Assert.assertEquals(ApiResponse.getStatusCode(), HttpStatus.SC_OK);
         ApiResponse<Void> response = restAPIAdmin.importThrottlePolicy(exportedFileAdvancedPolicy, false);
         Assert.assertEquals(response.getStatusCode(), HttpStatus.SC_CREATED);
+    }
+
+    /**
+     * Deletes the policies this test created or imported. The import tests re-create them with new IDs, so they are
+     * looked up by name. They must not outlive this class: TestPolicyCustom throttles admin@carbon.super after 10
+     * requests a minute (key template $userId), and test modules that share the database would inherit it.
+     */
+    @AfterClass(alwaysRun = true)
+    public void destroy() throws Exception {
+
+        if (userMode != TestUserMode.TENANT_ADMIN) {
+            // Tenant admins cannot add custom policies.
+            deletePolicyByName(CUSTOM_POLICY_TYPE, CUSTOM_POLICY_NAME);
+        }
+        deletePolicyByName(SUBSCRIPTION_POLICY_TYPE, SUBSCRIPTION_POLICY_NAME);
+        deletePolicyByName(APPLICATION_POLICY_TYPE, APPLICATION_POLICY_NAME);
+        deletePolicyByName(ADVANCED_POLICY_TYPE, ADVANCED_POLICY_NAME);
+    }
+
+    /**
+     * Deletes a throttling policy by name, if it exists
+     *
+     * @param policyType Throttling Policy type (api, app, sub or global)
+     * @param policyName Throttle Policy name
+     * @throws ApiException if the policy cannot be looked up or deleted
+     */
+    private void deletePolicyByName(String policyType, String policyName) throws ApiException {
+
+        List<ThrottlePolicyDetailsDTO> policies;
+        try {
+            policies = restAPIAdmin.getThrottlePolicies("type:" + policyType + " name:" + policyName).getList();
+        } catch (ApiException e) {
+            if (e.getCode() == HttpStatus.SC_NOT_FOUND) {
+                return;
+            }
+            throw e;
+        }
+        if (policies == null || policies.isEmpty()) {
+            return;
+        }
+        String policyId = policies.get(0).getUuid();
+        switch (policyType) {
+            case CUSTOM_POLICY_TYPE:
+                restAPIAdmin.deleteCustomThrottlingPolicy(policyId);
+                break;
+            case SUBSCRIPTION_POLICY_TYPE:
+                restAPIAdmin.deleteSubscriptionThrottlingPolicy(policyId);
+                break;
+            case APPLICATION_POLICY_TYPE:
+                restAPIAdmin.deleteApplicationThrottlingPolicy(policyId);
+                break;
+            case ADVANCED_POLICY_TYPE:
+                restAPIAdmin.deleteAdvancedThrottlingPolicy(policyId);
+                break;
+            default:
+                throw new IllegalArgumentException("Unknown throttling policy type: " + policyType);
+        }
     }
 
     /**
