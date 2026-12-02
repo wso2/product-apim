@@ -24,9 +24,12 @@ const orderRoutes = require('./routes/orderRoutes');
 const app = express();
 const port = process.env.PORT || 3001;
 
-app.use(bodyParser.text({ type: 'text/plain' }));
-app.use(bodyParser.text({ type: 'text/xml' }));
-app.use(bodyParser.json());
+// Keeps the exact request bytes beside the parsed body, so a route can report what it actually received
+// (/reflect-body-sensitive) rather than a re-serialization of the parsed value. Adds a property; parsing is unchanged.
+const keepRawBody = (req, res, buf) => { req.rawBody = buf; };
+app.use(bodyParser.text({ type: 'text/plain', verify: keepRawBody }));
+app.use(bodyParser.text({ type: 'text/xml', verify: keepRawBody }));
+app.use(bodyParser.json({ verify: keepRawBody }));
 
 // Deterministic Atom feed fixture for the legacy YouTube sample API invocation test. The public YouTube Data API
 // used by the legacy test is retired, so serve the expected feed shape locally while preserving its request path.
