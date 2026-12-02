@@ -171,6 +171,139 @@ Feature: Publisher API Revisions
       | publisherUser             |
       | publisherUser@tenant1.com |
 
+  # Client certificates (mutual SSL) are copied into every revision. Deleting a client certificate and adding a
+  # different certificate under the same alias must not break later revisions: a deleted certificate left in the
+  # working copy alongside the re-added one made the revision copy collide on the client certificate table's
+  # primary key (HTTP 500). The two certificates have different validity periods, so reading the validity back
+  # after the restore proves WHICH certificate the revision captured.
+  @cap:publisher @feat:revisions @rule:client-certificates @type:regression
+  Scenario Outline: A revision taken after a client certificate is deleted and re-added with the same alias restores the re-added certificate as <actor>
+    Given The system is ready and I have valid publisher access tokens as "<actor>"
+    And I put JSON payload from file "artifacts/payloads/create_apim_mutualssl_api.json" in context as "reAddCertApiPayload"
+    And I create an "apis" resource with payload "reAddCertApiPayload" as "reAddCertApiId"
+    Then The response status code should be 201
+    When I generate a unique alphanumeric value and store it as "reAddCertAlias"
+    And I upload client certificate "artifacts/certs/mutualssl/cert_chain_root.cer" with alias "{{reAddCertAlias}}" and key type "PRODUCTION" to API "reAddCertApiId" for tier "Unlimited"
+    Then The response status code should be 201
+    When I put the following JSON payload in context as "reAddCertFirstRev"
+    """
+    {"description":"revision with the original client certificate"}
+    """
+    And I make a request to create a revision for "apis" resource "reAddCertApiId" with payload "reAddCertFirstRev"
+    Then The response status code should be 201
+
+    # Delete the certificate and add a different one under the same alias, then take another revision.
+    When I delete client certificate with alias "{{reAddCertAlias}}" and key type "PRODUCTION" from API "reAddCertApiId"
+    Then The response status code should be 200
+    When I upload client certificate "artifacts/certs/mutualssl/cert_chain_intermediate.cer" with alias "{{reAddCertAlias}}" and key type "PRODUCTION" to API "reAddCertApiId" for tier "Unlimited"
+    Then The response status code should be 201
+    When I retrieve client certificate with alias "{{reAddCertAlias}}" and key type "PRODUCTION" of API "reAddCertApiId"
+    Then The response status code should be 200
+    And I extract response field "validity.from" and store it as "reAddedCertFrom"
+    And I extract response field "validity.to" and store it as "reAddedCertTo"
+    When I put the following JSON payload in context as "reAddCertSecondRev"
+    """
+    {"description":"revision with the re-added client certificate"}
+    """
+    And I make a request to create a revision for "apis" resource "reAddCertApiId" with payload "reAddCertSecondRev"
+    Then The response status code should be 201
+    And I extract response field "id" and store it as "reAddCertSecondRevId"
+
+    # Remove the certificate from the working copy so the restore has to bring it back.
+    When I delete client certificate with alias "{{reAddCertAlias}}" and key type "PRODUCTION" from API "reAddCertApiId"
+    Then The response status code should be 200
+
+    # Restoring that revision brings back exactly one certificate under the alias: the re-added one.
+    When I restore revision "reAddCertSecondRevId" of "apis" resource "reAddCertApiId"
+    Then The response status code should be 201
+    When I retrieve the "PRODUCTION" client certificates of API "reAddCertApiId" with alias "{{reAddCertAlias}}"
+    Then The response status code should be 200
+    And The value of response field "count" should be "1"
+    When I retrieve client certificate with alias "{{reAddCertAlias}}" and key type "PRODUCTION" of API "reAddCertApiId"
+    Then The response status code should be 200
+    And The value of response field "validity.from" should be "{{reAddedCertFrom}}"
+    And The value of response field "validity.to" should be "{{reAddedCertTo}}"
+
+    Examples:
+      | actor                     |
+      | publisherUser             |
+      | publisherUser@tenant1.com |
+
+  # The counterpart: a deleted client certificate must not be carried into a revision taken after the delete, so
+  # restoring that revision removes a certificate added to the working copy afterwards and leaves the API with no
+  # certificate under the alias.
+  @cap:publisher @feat:revisions @rule:client-certificates @type:regression
+  Scenario Outline: A client certificate deleted before a revision is not restored from that revision as <actor>
+    Given The system is ready and I have valid publisher access tokens as "<actor>"
+    And I put JSON payload from file "artifacts/payloads/create_apim_mutualssl_api.json" in context as "delCertApiPayload"
+    And I create an "apis" resource with payload "delCertApiPayload" as "delCertApiId"
+    Then The response status code should be 201
+    When I generate a unique alphanumeric value and store it as "delCertAlias"
+    And I upload client certificate "artifacts/certs/mutualssl/cert_chain_root.cer" with alias "{{delCertAlias}}" and key type "PRODUCTION" to API "delCertApiId" for tier "Unlimited"
+    Then The response status code should be 201
+    When I put the following JSON payload in context as "delCertFirstRev"
+    """
+    {"description":"revision with the client certificate"}
+    """
+    And I make a request to create a revision for "apis" resource "delCertApiId" with payload "delCertFirstRev"
+    Then The response status code should be 201
+    When I delete client certificate with alias "{{delCertAlias}}" and key type "PRODUCTION" from API "delCertApiId"
+    Then The response status code should be 200
+    When I put the following JSON payload in context as "delCertSecondRev"
+    """
+    {"description":"revision after the client certificate was deleted"}
+    """
+    And I make a request to create a revision for "apis" resource "delCertApiId" with payload "delCertSecondRev"
+    Then The response status code should be 201
+    And I extract response field "id" and store it as "delCertSecondRevId"
+
+    # Add a certificate to the working copy again so the restore has to remove it.
+    When I upload client certificate "artifacts/certs/mutualssl/cert_chain_root.cer" with alias "{{delCertAlias}}" and key type "PRODUCTION" to API "delCertApiId" for tier "Unlimited"
+    Then The response status code should be 201
+    When I restore revision "delCertSecondRevId" of "apis" resource "delCertApiId"
+    Then The response status code should be 201
+    When I retrieve the "PRODUCTION" client certificates of API "delCertApiId" with alias "{{delCertAlias}}"
+    Then The response status code should be 200
+    And The value of response field "count" should be "0"
+
+    Examples:
+      | actor                     |
+      | publisherUser             |
+      | publisherUser@tenant1.com |
+
+  # A client certificate alias is unique within a tenant, including aliases still held by API revisions. Once
+  # another API's revision holds the alias, adding it to a second API is rejected up front with 409, instead of
+  # being accepted and making that second API's next revision fail.
+  @cap:publisher @feat:revisions @rule:client-certificates @type:negative
+  Scenario Outline: A client certificate alias held by a revision of another API is rejected with 409 as <actor>
+    Given The system is ready and I have valid publisher access tokens as "<actor>"
+    And I put JSON payload from file "artifacts/payloads/create_apim_mutualssl_api.json" in context as "aliasHolderApiPayload"
+    And I create an "apis" resource with payload "aliasHolderApiPayload" as "aliasHolderApiId"
+    Then The response status code should be 201
+    When I generate a unique alphanumeric value and store it as "heldCertAlias"
+    And I upload client certificate "artifacts/certs/mutualssl/cert_chain_root.cer" with alias "{{heldCertAlias}}" and key type "PRODUCTION" to API "aliasHolderApiId" for tier "Unlimited"
+    Then The response status code should be 201
+    When I put the following JSON payload in context as "aliasHolderRev"
+    """
+    {"description":"revision holding the client certificate alias"}
+    """
+    And I make a request to create a revision for "apis" resource "aliasHolderApiId" with payload "aliasHolderRev"
+    Then The response status code should be 201
+    When I delete client certificate with alias "{{heldCertAlias}}" and key type "PRODUCTION" from API "aliasHolderApiId"
+    Then The response status code should be 200
+
+    When I put JSON payload from file "artifacts/payloads/create_apim_mutualssl_api.json" in context as "aliasClaimerApiPayload"
+    And I create an "apis" resource with payload "aliasClaimerApiPayload" as "aliasClaimerApiId"
+    Then The response status code should be 201
+    When I upload client certificate "artifacts/certs/mutualssl/cert_chain_root.cer" with alias "{{heldCertAlias}}" and key type "PRODUCTION" to API "aliasClaimerApiId" for tier "Unlimited"
+    Then The response status code should be 409
+    And The response should contain "is already used by a revision of another API or API Product in this tenant"
+
+    Examples:
+      | actor                     |
+      | publisherUser             |
+      | publisherUser@tenant1.com |
+
   # ---------------------------------------------------------------------------------------------------------
   # Revision operations against an id that names nothing. Ports the nine invalid-id negatives of
   # APIRevisionTestCase (create / delete / deploy / restore / undeploy x invalid API UUID / invalid revision
