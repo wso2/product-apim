@@ -1656,7 +1656,7 @@
                   http-method="DELETE"
         >
             <Permissions>/permission/admin/manage/identity/applicationmgt/delete</Permissions>
-            <Scopes>iinternal_application_mgt_delete</Scopes>
+            <Scopes>internal_application_mgt_delete</Scopes>
         </Resource>
         <Resource context="(.*)/keymanager-operations/revoke-one-time-token(.*)" secured="true"
                   http-method="POST"
