@@ -1,0 +1,15 @@
+# Feature-specific TOML overlay for the IntegrationV2-AiFaultFailoverDisabled block.
+#
+# Merged ON TOP of the shared `basic` overlay (base + basic + this) via tomlExtraOverlayPath — only the
+# extra key this feature needs lives here.
+#
+# The key reaches the product as AiConfiguration/FailoverConfigurations/HandleTransportFailures in
+# api-manager.xml (api-manager.xml.j2 renders `{{apim.ai.failover_configurations.handle_transport_failures}}`
+# there) and is read back by APIUtil.isFaultFailoverEnabled(). The product default is true. With it false,
+# TemplateBuilderUtil computes `faultFailoverEnabled = APIUtil.isFaultFailoverEnabled() && hasModelFailoverPolicy(api)`
+# as false regardless of whether a modelFailover policy is attached, so a deployed AI API gets no onError
+# routing to its _EndpointsFaultSeq and no fault sequence at all — a target-endpoint timeout or connection
+# reset is never retried against a fallback model, even with the policy configured.
+
+[apim.ai.failover_configurations]
+handle_transport_failures = false

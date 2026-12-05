@@ -727,6 +727,64 @@ public class APIInvocationSteps {
         invokeApiByContext(resolvedContext, httpMethod, accessToken, payload);
     }
 
+    /** Context key under which a timed invocation records its wall-clock duration for a following assertion. */
+    private static final String LAST_INVOCATION_ELAPSED_MILLIS_KEY = "lastInvocationElapsedMillis";
+
+    /**
+     * Same single invocation as above, but also records elapsed wall-clock time so a following step can assert
+     * whether the call returned quickly or paid a full upstream timeout — e.g. to distinguish a model-failover
+     * {@code suspendDuration} skip (fast) from a genuine retry against the target endpoint (slow, bounded by its
+     * {@code requestTimeout}). Not for throughput measurement: this times one call end-to-end over the network,
+     * including client/connection overhead, so assertions on it should use thresholds well clear of that noise.
+     */
+    @When("I invoke the API at gateway context {string} once with method {string} using access token {string} and payload {string}, timing the call")
+    public void invokeApiByContextOnceTimingTheCall(String context, String httpMethod, String accessToken,
+                                                     String payload) throws IOException {
+
+        String resolvedContext = Utils.resolveContextPlaceholders(context);
+        long started = System.currentTimeMillis();
+        invokeApiByContext(resolvedContext, httpMethod, accessToken, payload);
+        TestContext.set(LAST_INVOCATION_ELAPSED_MILLIS_KEY, System.currentTimeMillis() - started);
+    }
+
+    /** Asserts the last {@code timing the call} invocation returned faster than a threshold (e.g. a suspended
+     *  target model was skipped rather than retried). */
+    @Then("The last invocation should have taken less than {int} milliseconds")
+    public void lastInvocationShouldHaveTakenLessThan(int maxMillis) {
+        long elapsed = requireLastInvocationElapsedMillis();
+        Assert.assertTrue(elapsed < maxMillis,
+                "Expected the last timed invocation to complete in under " + maxMillis + " ms, but it took "
+                        + elapsed + " ms");
+    }
+
+    /** Asserts the last {@code timing the call} invocation took at least a threshold (e.g. a target model was
+     *  genuinely retried and paid its own {@code requestTimeout}, rather than being skipped as suspended). */
+    @Then("The last invocation should have taken at least {int} milliseconds")
+    public void lastInvocationShouldHaveTakenAtLeast(int minMillis) {
+        long elapsed = requireLastInvocationElapsedMillis();
+        Assert.assertTrue(elapsed >= minMillis,
+                "Expected the last timed invocation to take at least " + minMillis + " ms, but it took only "
+                        + elapsed + " ms");
+    }
+
+    private long requireLastInvocationElapsedMillis() {
+        Object value = TestContext.get(LAST_INVOCATION_ELAPSED_MILLIS_KEY);
+        Assert.assertNotNull(value, "No invocation has been timed yet (use the \"...timing the call\" step first)");
+        return ((Number) value).longValue();
+    }
+
+    /**
+     * Blocks for a fixed duration. For a pure time-based gate with no product signal to poll — e.g. letting a
+     * model-failover {@code suspendDuration} window expire — there is nothing to await, so a bounded sleep is the
+     * correct primitive (the §4 "wait, never sleep" rule targets replacing a POLLABLE readiness condition with a
+     * guessed delay; this precedent already exists for asserting an absence over a fixed window, see
+     * {@code LoggingSteps#controlPlaneLogFileShouldNotGainLine}). Do not reuse this for anything pollable.
+     */
+    @When("I wait for {int} seconds")
+    public void iWaitForSeconds(int seconds) throws InterruptedException {
+        Thread.sleep(seconds * 1000L);
+    }
+
     /**
      * Asserts the exact outcome of a matrix invocation, pinning the backend dispatch whenever the expected outcome
      * is successful. Negative scope cases intentionally assert only the exact denial status because the request must

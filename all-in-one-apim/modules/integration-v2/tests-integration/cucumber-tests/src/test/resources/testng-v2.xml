@@ -583,6 +583,20 @@
         </classes>
     </test>
 
+    <!-- apim.ai.failover_configurations.handle_transport_failures=false: fault-path failover must not trigger
+         even with a modelFailover policy attached. Needs its own block since the config is server-wide. -->
+    <test name="IntegrationV2-AiFaultFailoverDisabled" parallel="classes" thread-count="2">
+        <parameter name="group" value="group2"/>
+        <parameter name="blockLabel" value="ai-fault-failover-disabled"/>
+        <parameter name="apimCpuLimit" value="1"/>
+        <parameter name="initTenantUsers" value="true"/>
+        <parameter name="initBackend" value="true"/>
+        <parameter name="tomlExtraOverlayPath" value="src/test/resources/artifacts/configFiles/aiFaultFailoverDisabled/deployment.toml"/>
+        <classes>
+            <class name="org.wso2.am.integration.cucumbertests.runners.block.GatewayAiFaultFailoverDisabledRunner"/>
+        </classes>
+    </test>
+
     <!-- Suppressing the Resident Key Manager breaks API creation. -->
     <test name="IntegrationV2-Is7DefaultKeyManager" parallel="classes" thread-count="1">
         <parameter name="group" value="group2"/>
