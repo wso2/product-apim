@@ -63,6 +63,10 @@
     <!-- Following parameter will set the host name for the epr-->
     <!--<parameter name="hostname" locked="true">myhost.com</parameter>-->
 
+    {% for parameter_key,parameter_value in axis2_transport.parameter.items() %}
+    <parameter name="{{parameter_key}}" locked="false">{{parameter_value}}</parameter>
+    {% endfor %}
+
     <!-- ================================================= -->
     <!-- Message Receivers -->
     <!-- ================================================= -->
