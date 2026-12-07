@@ -234,6 +234,7 @@
     <implementation type="memory" maxSize="500"/>
     <onCacheHit>
         <property name="api.analytics.cacheHit" value="true" scope="default"/>
+        <property name="activityid" expression="get-property('axis2','correlation_id')" scope="transport" type="STRING"/>
         <respond/>
     </onCacheHit>
 </cache>
