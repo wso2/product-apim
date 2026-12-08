@@ -582,6 +582,22 @@
         </classes>
     </test>
 
+    <!-- apim.ai.failover_configurations.handle_transport_failures=false: set on both CP (gates template
+         generation) and Gateway (AIAPIMediator's own runtime check reads it independently too — see CFG-5
+         in the manual-test notes: gateway false + CP true still gives no failover). -->
+    <test name="IntegrationV2-Distributed-AiFaultFailoverDisabled" parallel="classes" thread-count="2">
+        <parameter name="group" value="group2"/>
+        <parameter name="blockLabel" value="distributed-ai-fault-failover-disabled"/>
+        <parameter name="apimCpuLimit" value="1"/>
+        <parameter name="initTenantUsers" value="true"/>
+        <parameter name="initBackend" value="true"/>
+        <parameter name="tomlExtraOverlayPath.cp" value="src/test/resources/artifacts/configFiles/aiFaultFailoverDisabled/deployment.toml"/>
+        <parameter name="tomlExtraOverlayPath.gateway" value="src/test/resources/artifacts/configFiles/aiFaultFailoverDisabled/deployment.toml"/>
+        <classes>
+            <class name="org.wso2.am.integration.cucumbertests.runners.block.GatewayAiFaultFailoverDisabledRunner"/>
+        </classes>
+    </test>
+
     <!-- Suppressing the Resident Key Manager breaks API creation. -->
     <test name="IntegrationV2-Distributed-Is7DefaultKeyManager" parallel="classes" thread-count="1">
         <parameter name="group" value="group2"/>
