@@ -18,8 +18,8 @@ function broker(...answers) {
         calls,
         sleeps,
         options: { now: () => clock, sleep: async ms => { sleeps.push(ms); clock += ms; } },
-        request: async (method, path, body) => {
-            calls.push([method, path, body]);
+        request: async (method, path, body, options) => {
+            calls.push([method, path, body, options]);
             return answers.length > 1 ? answers.shift() : answers[0];
         },
     };
@@ -28,7 +28,7 @@ function broker(...answers) {
 test('returns at once when the broker accepts the call', async () => {
     const b = broker(ok);
     assert.equal(await sempUntilSettled(b.request, 'PATCH', '/x', { a: 1 }, b.options), ok);
-    assert.deepEqual(b.calls, [['PATCH', '/x', { a: 1 }]]);
+    assert.deepEqual(b.calls, [['PATCH', '/x', { a: 1 }, { timeoutMs: 180_000 }]]);
     assert.deepEqual(b.sleeps, []);
 });
 
@@ -59,4 +59,15 @@ test('accepts ALREADY_EXISTS only when the caller allows it, e.g. a create retri
 
     const strict = broker(alreadyExists);
     await assert.rejects(sempUntilSettled(strict.request, 'POST', '/p', {}, strict.options), /ALREADY_EXISTS/);
+});
+
+test('bounds each call by the time left before the deadline, and sends none once it has passed', async () => {
+    const b = broker(timeOut, ok);
+    await sempUntilSettled(b.request, 'PATCH', '/x', {}, { ...b.options, deadline: 10_000 });
+    assert.deepEqual(b.calls.map(call => call[3]), [{ timeoutMs: 10_000 }, { timeoutMs: 8_000 }]);
+
+    const late = broker(ok);
+    await assert.rejects(sempUntilSettled(late.request, 'PATCH', '/x', {}, { ...late.options, deadline: 0 }),
+        /deadline passed/);
+    assert.equal(late.calls.length, 0);
 });

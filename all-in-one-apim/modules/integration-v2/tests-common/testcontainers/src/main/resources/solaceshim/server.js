@@ -233,7 +233,7 @@ const SEMP_USER = process.env.SEMP_USER || 'admin';
 const SEMP_PASSWORD = process.env.SEMP_PASSWORD || 'admin';
 const SEMP_VPN = process.env.SEMP_VPN || 'default';
 
-async function sempRequest(method, path, body) {
+async function sempRequest(method, path, body, { timeoutMs } = {}) {
     if (!SEMP_URL) { log(`     semp: SKIPPED (no SEMP_URL; running without a broker) ${method} ${path}`); return null; }
     const url = `${SEMP_URL}/SEMP/v2/config/msgVpns/${SEMP_VPN}${path}`;
     const auth = Buffer.from(`${SEMP_USER}:${SEMP_PASSWORD}`).toString('base64');
@@ -242,6 +242,8 @@ async function sempRequest(method, path, body) {
             method,
             headers: { Authorization: `Basic ${auth}`, 'Content-Type': 'application/json' },
             body: body === undefined ? undefined : JSON.stringify(body),
+            // Also aborts reading the body below.
+            signal: timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs),
         });
         const text = await res.text();
         log(`     semp: ${method} ${path} -> ${res.status}${res.ok ? '' : ' ' + text.slice(0, 180)}`);

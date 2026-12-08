@@ -32,7 +32,12 @@ async function sempUntilSettled(request, method, path, body, {
     log = () => {},
 } = {}) {
     for (let attempt = 1, delay = firstDelayMs; ; attempt++, delay = Math.min(delay * 2, maxDelayMs)) {
-        const response = await request(method, path, body);
+        const timeoutMs = deadline - now();
+        if (timeoutMs <= 0) {
+            throw new Error(`${method} ${path || '/'} -> deadline passed; broker still not settled after ${attempt - 1} attempt(s)`);
+        }
+        // Bounded by the remaining deadline, so an in-flight call cannot outlive it.
+        const response = await request(method, path, body, { timeoutMs });
         if (response && response.status === 200) return response;
         if (acceptAlreadyExists && isAlreadyExists(response)) return response;
         const outcome = response ? `${response.status}${errorOf(response) ? ' ' + errorOf(response).status : ''}`
