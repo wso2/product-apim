@@ -50,6 +50,7 @@
 const http = require('node:http');
 const { aclProfileNameFor, reconcileAclProfile } = require('./acl-reconciliation');
 const { fetchPublicKeys } = require('./jwks');
+const { sempUntilSettled } = require('./semp-startup');
 
 const PORT = Number(process.env.PORT || 9081);
 
@@ -232,7 +233,7 @@ const SEMP_USER = process.env.SEMP_USER || 'admin';
 const SEMP_PASSWORD = process.env.SEMP_PASSWORD || 'admin';
 const SEMP_VPN = process.env.SEMP_VPN || 'default';
 
-async function sempRequest(method, path, body) {
+async function sempRequest(method, path, body, { timeoutMs } = {}) {
     if (!SEMP_URL) { log(`     semp: SKIPPED (no SEMP_URL; running without a broker) ${method} ${path}`); return null; }
     const url = `${SEMP_URL}/SEMP/v2/config/msgVpns/${SEMP_VPN}${path}`;
     const auth = Buffer.from(`${SEMP_USER}:${SEMP_PASSWORD}`).toString('base64');
@@ -241,6 +242,8 @@ async function sempRequest(method, path, body) {
             method,
             headers: { Authorization: `Basic ${auth}`, 'Content-Type': 'application/json' },
             body: body === undefined ? undefined : JSON.stringify(body),
+            // Also aborts reading the body below.
+            signal: timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs),
         });
         const text = await res.text();
         log(`     semp: ${method} ${path} -> ${res.status}${res.ok ? '' : ' ' + text.slice(0, 180)}`);
@@ -339,10 +342,15 @@ async function configureApimOAuth() {
     if (!SEMP_URL) { log('     semp: SKIPPED OAuth config (no SEMP_URL; running without a broker)'); return; }
     if (!APIM_JWKS_URL) { log('     semp: SKIPPED OAuth config (no APIM_JWKS_URL set)'); return; }
     const profile = `/authenticationOauthProfiles/${encodeURIComponent(OAUTH_PROFILE)}`;
+    // One 3-minute retry deadline for all calls; a failure exits before the port opens.
+    const deadline = Date.now() + 180_000;
+    const settled = (method, path, body, options) =>
+        sempUntilSettled(sempRequest, method, path, body, { log, deadline, ...options });
 
-    // 400 here just means the profile survived a restart; the PATCH below is what makes it correct either way.
-    await semp('POST', '/authenticationOauthProfiles', { oauthProfileName: OAUTH_PROFILE, enabled: false });
-    const configured = await semp('PATCH', profile, {
+    // ALREADY_EXISTS is fine: the PATCH below makes the profile correct either way.
+    await settled('POST', '/authenticationOauthProfiles', { oauthProfileName: OAUTH_PROFILE, enabled: false },
+        { acceptAlreadyExists: true });
+    await settled('PATCH', profile, {
         oauthRole: 'resource-server',
         endpointJwks: BROKER_JWKS_URL,
         issuer: APIM_TOKEN_ISSUER,
@@ -352,8 +360,8 @@ async function configureApimOAuth() {
         resourceServerValidateScopeEnabled: false,
         resourceServerValidateIssuerEnabled: false,
     });
-    const enabled = await semp('PATCH', profile, { enabled: true });
-    const vpn = await semp('PATCH', '', {
+    await settled('PATCH', profile, { enabled: true });
+    await settled('PATCH', '', {
         authenticationOauthEnabled: true,
         authenticationOauthDefaultProfileName: OAUTH_PROFILE,
         // Basic auth OFF. Not tidiness: the VPN ships `authenticationBasicType: "none"`, under which the
@@ -369,15 +377,9 @@ async function configureApimOAuth() {
     //   no clientUsername for the consumer key -> 403 "Client Username Is Shutdown"
     //   clientUsername provisioned             -> 200
     //   clientUsername deleted again           -> 403 "Client Username Is Shutdown"
-    const noFallback = await semp('PATCH', '/clientUsernames/default', { enabled: false });
+    await settled('PATCH', '/clientUsernames/default', { enabled: false });
 
-    if ([configured, enabled, vpn, noFallback].every((s) => s === 200)) {
-        log(`     semp: broker configured as OAuth resource server for ${APIM_TOKEN_ISSUER}`);
-    } else {
-        // Loud, because a partial config fails invocations in a way whose cause is invisible from the test's
-        // point of view (a 403 with no detail), and silently voids the negatives.
-        log('     semp: WARNING OAuth config INCOMPLETE -- publishes will fail and negatives are unsound');
-    }
+    log(`     semp: broker configured as OAuth resource server for ${APIM_TOKEN_ISSUER}`);
 }
 
 /*
@@ -799,6 +801,7 @@ const server = http.createServer((req, res) => {
  * symptom is the invalid-token scenario failing minutes later because the broker accepted a bad token --
  * which points at the test rather than at the provisioning that actually failed. Exiting instead fails
  * shim.start() at the cause. A HANG is covered by the probe's own startup timeout, for the same reason.
+ * A busy broker (229 TIME_OUT) is retried, not failed (semp-startup.js).
  *
  * This does NOT require APIM to be up: nothing is fetched now, only configured. The broker fetches the
  * JWKS lazily when it first validates a token, which is long after APIM has booted. The broker starts
