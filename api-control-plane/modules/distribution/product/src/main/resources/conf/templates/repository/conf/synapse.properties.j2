@@ -57,4 +57,7 @@ synapse.endpoint.http.oauth.token.endpoint.trust.store.password={{apim.mediator_
 {% if apim.mediator_config.oauth.disable_retry_message_building is defined %}
 synapse.endpoint.http.oauth.token.retry.message.building.disabled={{apim.mediator_config.oauth.disable_retry_message_building}}
 {% endif %}
+{% if apim.mediator_config.oauth.preserve_correlation_id_on_retry is defined %}
+synapse.endpoint.http.oauth.retry.preserve.correlation.id={{apim.mediator_config.oauth.preserve_correlation_id_on_retry}}
+{% endif %}
 {% endif %}
