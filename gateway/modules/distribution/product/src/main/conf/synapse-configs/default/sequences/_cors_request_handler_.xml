@@ -25,7 +25,7 @@
                </filter>
             </then>
          </filter>
-         <filter source="boolean($trp:Access-Control-Expose-Headers) = false and $ctx:REST_METHOD = 'OPTIONS'" regex="true">
+         <filter source="boolean($trp:Access-Control-Expose-Headers) = false and boolean($ctx:Access-Control-Expose-Headers)" regex="true">
             <then>
                <property name="Access-Control-Expose-Headers" expression="$ctx:Access-Control-Expose-Headers" scope="transport" type="STRING"/>
             </then>
