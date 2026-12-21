@@ -1525,53 +1525,91 @@ jobs:
           if-no-files-found: warn
 
   notify-failure:
-    needs: [prepare-and-migrate]
+    needs: [update-and-build, prepare-and-migrate]
     if: failure()
     runs-on: codebuild-wso2_product-apim-${{ github.run_id }}-${{ github.run_attempt }}
     permissions:
       actions: read
     steps:
-      - name: Identify failed databases and notify Google Chat
+      - name: Identify failed stage and notify Google Chat
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GOOGLE_CHAT_WEBHOOK_URL: ${{ secrets.GOOGLE_CHAT_WEBHOOK_URL }}
+          BUILD_RESULT: ${{ needs.update-and-build.result }}
+          MIGRATE_RESULT: ${{ needs.prepare-and-migrate.result }}
+          TARGET_VERSION: ${{ needs.update-and-build.outputs.latest_version }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          echo "Fetching job status from GitHub API..."
+          echo "update-and-build=$BUILD_RESULT prepare-and-migrate=$MIGRATE_RESULT"
 
           # Fetch API response and capture HTTP status code
+          # || true: curl exits non-zero on a connection failure, which would abort
+          # this step under bash -e and send no alert at all. It writes 000 to stdout
+          # in that case, which the HTTP_RESPONSE check below routes to the fallback.
           HTTP_RESPONSE=$(curl -s -w "%{http_code}" \
             -H "Authorization: Bearer $GH_TOKEN" \
-            "${{ github.api_url }}/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs" \
-            -o job_data.json)
+            --max-time 30 \
+            "${{ github.api_url }}/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?per_page=100" \
+            -o job_data.json || true)
 
-          # Validate the API response structure
-          if [ "$HTTP_RESPONSE" -ne 200 ]; then
-            FAILED_DBS="API Error (Status: $HTTP_RESPONSE)"
-          elif ! jq -e '.jobs' job_data.json >/dev/null 2>&1; then
-            ERROR_MSG=$(jq -r '.message // "Unknown Error"' job_data.json)
-            FAILED_DBS="API Data Error ($ERROR_MSG)"
+          FAILED_STEP=""
+          FAILED_DBS=""
+          FAILED_JOBS=""
+
+          if [ "$HTTP_RESPONSE" -eq 200 ] && jq -e '.jobs' job_data.json >/dev/null 2>&1; then
+            # Every failed job, whatever stage it belongs to
+            FAILED_JOBS=$(jq -r '[.jobs[]
+              | select(.conclusion == "failure" or .conclusion == "timed_out")
+              | .name] | join(", ")' job_data.json)
+
+            # First failing step, to name the actual point of failure
+            FAILED_STEP=$(jq -r '[.jobs[]
+              | select(.conclusion == "failure" or .conclusion == "timed_out") | . as $j
+              | ($j.steps // [])[]
+              | select(.conclusion == "failure" or .conclusion == "timed_out")
+              | "\($j.name) -> \(.name)"] | first // ""' job_data.json)
+
+            # Databases whose migration leg failed
+            FAILED_DBS=$(jq -r '[.jobs[]
+              | select((.conclusion == "failure" or .conclusion == "timed_out")
+                       and (.name | startswith("prepare-and-migrate")))
+              | .name | sub("^prepare-and-migrate - "; "")] | join(", ")' job_data.json)
           else
-            FAILED_DBS=$(jq -r '[.jobs[] | select((.conclusion == "failure" or .conclusion == "timed_out") and (.name | contains("prepare-and-migrate"))) | .name | gsub("prepare-and-migrate - "; "")] | join(", ")' job_data.json)
+            FAILED_JOBS="GitHub API unavailable (HTTP $HTTP_RESPONSE)"
           fi
 
-          if [ -z "$FAILED_DBS" ]; then
-            FAILED_DBS="Multiple/Unknown (Check Workflow Logs)"
+          # The build failing is not a migration failure - report it as its own stage
+          if [ "$BUILD_RESULT" != "success" ]; then
+            TITLE="❌ *APIM distribution build failed* - migration tests did not run"
+            BODY="Stage: *update-and-build*"
+            if [ -n "$TARGET_VERSION" ]; then
+              BODY="$BODY"$'\n'"Target carbon-apimgt version: *$TARGET_VERSION*"
+            fi
+          elif [ -n "$FAILED_DBS" ]; then
+            TITLE="❌ *APIM migration tests failed*"
+            BODY="Failed databases: *$FAILED_DBS*"
+          else
+            TITLE="❌ *APIM migration workflow failed*"
+            BODY="No database-specific failure identified (prepare-and-migrate: *$MIGRATE_RESULT*)"
+            if [ -n "$FAILED_JOBS" ]; then
+              BODY="$BODY"$'\n'"Failed jobs: *$FAILED_JOBS*"
+            fi
           fi
 
-          echo "Failed Databases identified: $FAILED_DBS"
+          if [ -n "$FAILED_STEP" ]; then
+            BODY="$BODY"$'\n'"First failed step: *$FAILED_STEP*"
+          fi
 
-          # Construct Payload
-          PAYLOAD=$(cat <<EOF
-          {
-            "text": "❌ *APIM Migration Tests Failed!*\nFailed Databases: *${FAILED_DBS}*\nPlease investigate the logs here: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          }
-          EOF
-          )
-          
-          echo "$PAYLOAD" | curl --fail --silent --show-error \
+          TEXT="$TITLE"$'\n'"$BODY"$'\n'"Logs: $RUN_URL"
+          echo "$TEXT"
+
+          # Build the payload with jq so quotes in job names cannot break the JSON
+          jq -n --arg text "$TEXT" '{text: $text}' > payload.json
+
+          curl --fail --silent --show-error \
             -X POST \
             -H 'Content-Type: application/json' \
-            -d @- \
+            -d @payload.json \
             "$GOOGLE_CHAT_WEBHOOK_URL"
 
   version-bump:
