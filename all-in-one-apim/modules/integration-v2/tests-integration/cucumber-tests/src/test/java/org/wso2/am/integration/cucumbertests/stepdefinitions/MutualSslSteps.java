@@ -95,6 +95,43 @@ public class MutualSslSteps {
     }
 
     /**
+     * Deletes an API's client certificate of a KEY TYPE by alias ({@code DELETE /apis/{apiId}/client-certs/
+     * {keyType}/{alias}}) as the acting publisher. Non-asserting; the feature asserts the status.
+     */
+    @When("I delete client certificate with alias {string} and key type {string} from API {string}")
+    public void iDeleteClientCertificateOfKeyType(String alias, String keyType, String apiId) throws Exception {
+        Requests.delete(clientCertificateURL(apiId, keyType, alias), Identity.publisherHeaders());
+    }
+
+    /**
+     * Reads one of an API's client certificates of a KEY TYPE by alias ({@code GET /apis/{apiId}/client-certs/
+     * {keyType}/{alias}}); the response carries the certificate's validity period, which identifies WHICH
+     * certificate currently holds the alias. Non-asserting; the feature asserts the status and fields.
+     */
+    @When("I retrieve client certificate with alias {string} and key type {string} of API {string}")
+    public void iRetrieveClientCertificateOfKeyType(String alias, String keyType, String apiId) throws Exception {
+        Requests.get(clientCertificateURL(apiId, keyType, alias), Identity.publisherHeaders());
+    }
+
+    /**
+     * Lists an API's client certificates of a KEY TYPE filtered by alias ({@code GET /apis/{apiId}/client-certs/
+     * {keyType}?alias=}); the feature asserts the response {@code count}. Non-asserting.
+     */
+    @When("I retrieve the {string} client certificates of API {string} with alias {string}")
+    public void iRetrieveClientCertificatesOfKeyTypeWithAlias(String keyType, String apiId, String alias)
+            throws Exception {
+        String url = Utils.getClientCertificatesByKeyTypeURL(Utils.getBaseUrl(),
+                TestContext.resolve(apiId).toString(), keyType)
+                + "?alias=" + Utils.urlEncode(Utils.resolveContextPlaceholders(alias));
+        Requests.get(url, Identity.publisherHeaders());
+    }
+
+    private static String clientCertificateURL(String apiId, String keyType, String alias) {
+        return Utils.getClientCertificatesByKeyTypeURL(Utils.getBaseUrl(), TestContext.resolve(apiId).toString(),
+                keyType) + "/" + Utils.urlEncode(Utils.resolveContextPlaceholders(alias));
+    }
+
+    /**
      * Base64url-encodes a PEM certificate from the classpath and stores it under a context key, so a scenario can
      * send it in the gateway's client-certificate header ({@code X-WSO2-CLIENT-CERTIFICATE}, the shipped
      * {@code apimgt.mutual_ssl.certificate_header} default) and prove that header does NOT substitute for a real
