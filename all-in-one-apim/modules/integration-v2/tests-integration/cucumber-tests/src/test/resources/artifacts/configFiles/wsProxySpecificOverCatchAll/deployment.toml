@@ -1,5 +1,6 @@
-# Gateway overlay for the IntegrationV2-Distributed-NewVersionNotification block. The all-in-one suite
-# carries this profile in the IntegrationV2-NewVersionNotification overlay.
+# Gateway overlay for the IntegrationV2-Distributed-NewVersionNotification block: the WebSocket proxy profiles
+# and the Moesif analytics keys. The all-in-one suite carries both in the IntegrationV2-NewVersionNotification
+# overlay.
 #
 # Tests that a specific profile takes precedence over a catch-all profile when both match the
 # backend hostname. Two profiles are loaded:
@@ -26,3 +27,33 @@ proxy_port = 3128
 target_hosts = ["nodebackend"]
 proxy_host = "squid-proxy"
 proxy_port = 3128
+
+# AnalyticsMoesifEventsRunner: the Moesif analytics publisher runs in the gateway, so its keys live here. They are
+# the same keys as the all-in-one overlay (newVersionNotificationWsProxySpecificOverCatchAll/deployment.toml),
+# which explains each value. The publisher sends to the collector over its own HTTP client, not the WebSocket
+# transport the proxy profiles above configure, so the Squid CONNECT counts are unaffected.
+[apim.analytics]
+enable = true
+type = "moesif"
+
+[apim.analytics.properties]
+moesif_base_url = "http://nodebackend:3029"
+moesifKey = "integration-mock-moesif-key"
+
+send_headers = "true"
+send_payloads = "true"
+payload_size_limit = "2000"
+capture_payloads_without_content_length = "true"
+
+sampling_enabled = "true"
+sampling_refresh_interval_ms = "5000"
+sampling_fallback_rate = "100"
+
+retry_buffer_enabled = "true"
+retry_buffer_size = "10000"
+retry_interval_seconds = "2"
+retry_log_multiplier = "2"
+
+[apim.analytics.mask]
+request_headers = ["X-Custom-Auth"]
+response_headers = ["X-Account-Number"]

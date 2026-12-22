@@ -85,6 +85,8 @@ public class DynamicSolaceBroker {
     public static final int SHIM_PORT = 8081;
     /** SEMP / management port — the independent validator tests assert against. */
     public static final int SEMP_PORT = 8080;
+    /** Health-check port, used for the broker's readiness wait. */
+    public static final int HEALTH_CHECK_PORT = 5550;
     /** Messaging ports surfaced so scenarios can invoke once a product flow needs it. */
     public static final int SMF_PORT = 55555;
     public static final int MQTT_PORT = 1883;
@@ -160,7 +162,8 @@ public class DynamicSolaceBroker {
         // 64MB /dev/shm it fails during startup, and it refuses to start below its file-descriptor floor.
         broker = new GenericContainer<>(
                 System.getProperty("solace.broker.docker.image.name", DEFAULT_BROKER_IMAGE))
-                .withExposedPorts(SEMP_PORT, SMF_PORT, MQTT_PORT, WS_MQTT_PORT, AMQP_PORT, REST_PORT)
+                .withExposedPorts(SEMP_PORT, HEALTH_CHECK_PORT, SMF_PORT, MQTT_PORT, WS_MQTT_PORT, AMQP_PORT,
+                        REST_PORT)
                 .withNetwork(network)
                 .withNetworkAliases(BROKER_ALIAS)
                 // These two names are exact. An invented single
@@ -175,13 +178,9 @@ public class DynamicSolaceBroker {
                     cmd.getHostConfig().withShmSize(1024L * 1024L * 1024L);
                     cmd.getHostConfig().withUlimits(new Ulimit[]{new Ulimit("nofile", 2448, 1048576)});
                 })
-                // Wait on SEMP answering, NOT on a log line. This image (SolOS 10.26.0) never logs
-                // "Primary Virtual Router is now active" or any other readiness line, while SEMP
-                // /config/about already returns 200. A log-message wait therefore hangs the full timeout and fails a working broker. SEMP is
-                // also precisely what scenarios assert against, so this waits on the real dependency.
-                .waitingFor(Wait.forHttp("/SEMP/v2/config/about")
-                        .forPort(SEMP_PORT)
-                        .withBasicCredentials(SEMP_USER, SEMP_PASSWORD)
+                // Wait on the broker's health check, which turns ready only once the broker can accept config.
+                .waitingFor(Wait.forHttp("/health-check/guaranteed-active")
+                        .forPort(HEALTH_CHECK_PORT)
                         .forStatusCode(200)
                         .withStartupTimeout(Duration.ofMinutes(6)));
         broker.withLogConsumer(new JclLogConsumer(logger));
@@ -227,7 +226,8 @@ public class DynamicSolaceBroker {
                         + ":9763/t/tenant1.com/oauth2/jwks\"]")
                 .withEnv("BROKER_JWKS_URL", "http://" + SHIM_ALIAS + ":" + SHIM_PORT + "/_mock/jwks")
                 .withEnv("APIM_TOKEN_ISSUER", "https://localhost:9443/oauth2/token")
-                .waitingFor(Wait.forListeningPort().withStartupTimeout(Duration.ofMinutes(2)));
+                // Longer than the shim's 3-minute SEMP retry window (semp-startup.js).
+                .waitingFor(Wait.forListeningPort().withStartupTimeout(Duration.ofMinutes(5)));
         shim.withLogConsumer(new JclLogConsumer(logger));
     }
 

@@ -528,7 +528,11 @@
         </classes>
     </test>
 
-    <!-- NewVersionNotificationRunner changes email delivery and tenant notification settings. -->
+    <!-- NewVersionNotificationRunner changes email delivery and tenant notification settings.
+         AnalyticsMoesifEventsRunner turns Moesif analytics on for the whole container, so the mock collector (port
+         3029) receives an event for every invocation here; its scenarios bucket events by their own trace header,
+         and break or re-rate the shared collector, so keep thread-count=1. The Moesif publisher runs in the
+         Gateway, so its overlay keys and loggers go to the Gateway. -->
     <test name="IntegrationV2-Distributed-NewVersionNotification" parallel="classes" thread-count="1">
         <parameter name="group" value="group2"/>
         <parameter name="blockLabel" value="distributed-new-version-notification"/>
@@ -538,9 +542,11 @@
         <parameter name="initProxy" value="true"/>
         <parameter name="tomlExtraOverlayPath.cp" value="src/test/resources/artifacts/configFiles/newVersionNotification/deployment.toml"/>
         <parameter name="tomlExtraOverlayPath.gateway" value="src/test/resources/artifacts/configFiles/wsProxySpecificOverCatchAll/deployment.toml"/>
+        <parameter name="serverFilesToCopy.gateway" value="src/test/resources/artifacts/configFiles/analytics/log4j2-gateway.properties::repository/conf/log4j2.properties"/>
         <classes>
             <class name="org.wso2.am.integration.cucumbertests.runners.block.NewVersionNotificationRunner"/>
             <class name="org.wso2.am.integration.cucumbertests.runners.block.GatewayWebSocketProxySpecificOverCatchAllRunner"/>
+            <class name="org.wso2.am.integration.cucumbertests.runners.block.AnalyticsMoesifEventsRunner"/>
         </classes>
     </test>
 
@@ -573,6 +579,22 @@
             <class name="org.wso2.am.integration.cucumbertests.runners.block.UnlimitedTierDisabledRunner"/>
             <class name="org.wso2.am.integration.cucumbertests.runners.block.ConfigurableDefaultPolicyRunner"/>
             <class name="org.wso2.am.integration.cucumbertests.runners.block.GatewayGeminiUnlimitedTierRunner"/>
+        </classes>
+    </test>
+
+    <!-- apim.ai.failover_configurations.handle_transport_failures=false: set on both CP (gates template
+         generation) and Gateway (AIAPIMediator's own runtime check reads it independently too — see CFG-5
+         in the manual-test notes: gateway false + CP true still gives no failover). -->
+    <test name="IntegrationV2-Distributed-AiFaultFailoverDisabled" parallel="classes" thread-count="2">
+        <parameter name="group" value="group2"/>
+        <parameter name="blockLabel" value="distributed-ai-fault-failover-disabled"/>
+        <parameter name="apimCpuLimit" value="1"/>
+        <parameter name="initTenantUsers" value="true"/>
+        <parameter name="initBackend" value="true"/>
+        <parameter name="tomlExtraOverlayPath.cp" value="src/test/resources/artifacts/configFiles/aiFaultFailoverDisabled/deployment.toml"/>
+        <parameter name="tomlExtraOverlayPath.gateway" value="src/test/resources/artifacts/configFiles/aiFaultFailoverDisabled/deployment.toml"/>
+        <classes>
+            <class name="org.wso2.am.integration.cucumbertests.runners.block.GatewayAiFaultFailoverDisabledRunner"/>
         </classes>
     </test>
 
