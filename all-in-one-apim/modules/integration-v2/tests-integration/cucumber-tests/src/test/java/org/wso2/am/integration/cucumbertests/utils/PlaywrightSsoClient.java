@@ -67,6 +67,13 @@ public final class PlaywrightSsoClient implements AutoCloseable {
     /** Internal hostnames the servers emit; the proxy tunnels these to the mapped container ports. */
     private final String apimInternal;
 
+    /**
+     * The origin the external Identity Server advertises ({@code https://wso2is:9443}, or
+     * {@code https://localhost:9444} when the block puts it on APIM's host): where its login page is served and
+     * the host its session cookies are scoped to.
+     */
+    private final String isAdvertised;
+
     /** APIM resident-IS authentication-framework session cookie; its reuse across consoles is single sign-on. */
     private static final String IS_SESSION_COOKIE = "commonAuthId";
 
@@ -77,10 +84,10 @@ public final class PlaywrightSsoClient implements AutoCloseable {
     private static final int LEAVE_CONSOLE_ATTEMPTS = 3;
 
     /**
-     * How long a console page may take to render the control a step enters it for. The control appears only once
-     * the page has loaded its bundle and its data.
+     * Bounds browser waits whose completion depends on APIM or Identity Server work: the suite's readiness deadline
+     * for server-side work ("... within 60 seconds" in the features).
      */
-    private static final int PAGE_READY_TIMEOUT_MS = 30000;
+    private static final int SERVER_BACKED_WAIT_MS = 60_000;
 
     /** Observes the console's own OIDC session checks in each top-level document. */
     private static final String OIDC_SESSION_OBSERVER = "(() => {"
@@ -99,6 +106,7 @@ public final class PlaywrightSsoClient implements AutoCloseable {
     /** {@code docTrail} size when the current SSO console open began; later hops belong to that open. */
     private int trailMarkAtConsoleOpen;
     private java.util.List<String> lastLogoutHops = java.util.Collections.emptyList();
+    private java.util.List<String> lastLogoutRequests = java.util.Collections.emptyList();
 
     /**
      * The resident-IS session the first console landing established. Every later console must present the same
@@ -114,10 +122,6 @@ public final class PlaywrightSsoClient implements AutoCloseable {
     private final Page page;
     /** Whether the browser proxy has a route to the gateway's internal localhost:8243 endpoint. */
     private boolean gatewayRouted;
-    /** The external IS as the browser reaches it (internal host, tunnelled by the CONNECT proxy). */
-    private static final String EXTERNAL_IS_BASE = "https://wso2is:9443/";
-    /** The external IS's authorize endpoint as the APIM-side OIDC IdP is registered with it. */
-    private static final String EXTERNAL_IS_AUTHORIZE = EXTERNAL_IS_BASE + "oauth2/authorize";
     /** Document-navigation trail ("status url") recorded from responses — the browser equivalent of walk hops. */
     private final java.util.List<String> docTrail = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
     /**
@@ -129,6 +133,9 @@ public final class PlaywrightSsoClient implements AutoCloseable {
      */
     private final java.util.List<com.microsoft.playwright.Request> docRequests =
             java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+    /** HTTP status of each document request that received a response, recorded as the response arrives. */
+    private final java.util.concurrent.ConcurrentMap<com.microsoft.playwright.Request, Integer>
+            docResponseStatuses = new java.util.concurrent.ConcurrentHashMap<>();
     /** Management-plane XHR/fetch calls (status method path) — diagnostic for stuck SPA form validation. */
     private final java.util.List<String> apiCalls = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
     private final java.util.concurrent.atomic.AtomicLong apiRequestSequence =
@@ -175,6 +182,17 @@ public final class PlaywrightSsoClient implements AutoCloseable {
         routes.put("wso2am:9443", apim);       // APIM network alias (if ever emitted)
         routes.put("apim-cp:9443", apim);      // Distributed CP hostname emitted by console redirects
         routes.put("wso2is:9443", is);         // federated IdP authorize/token host
+        Object isContainer = TestContext.get("blockIsContainer");
+        if (isContainer instanceof org.wso2.am.testcontainers.DynamicISContainer blockIs) {
+            // The block may move IS off wso2is:9443 (e.g. onto localhost:9444, APIM's own cookie host).
+            routes.put(URI.create(blockIs.getAdvertisedBaseUrl()).getAuthority(), is);
+            routes.put(URI.create(blockIs.getInternalBaseUrl()).getAuthority(), is);
+            String advertised = blockIs.getAdvertisedBaseUrl();
+            this.isAdvertised = advertised.substring(0, advertised.length() - 1);
+        } else {
+            this.isAdvertised = "https://" + org.wso2.am.testcontainers.DynamicISContainer.NETWORK_ALIAS + ":"
+                    + org.wso2.am.testcontainers.DynamicISContainer.HTTPS_PORT;
+        }
         // Testcontainers normally returns localhost for host-mapped URLs. Some Docker hosts (for example Colima)
         // require TESTCONTAINERS_HOST_OVERRIDE, which changes those URLs to the host IP. The browser can start at
         // that mapped authority before APIM redirects it to the stable internal hostname above, so route both.
@@ -309,6 +327,7 @@ public final class PlaywrightSsoClient implements AutoCloseable {
             try {
                 if ("document".equals(resp.request().resourceType())) {
                     docTrail.add(resp.status() + " " + resp.url());
+                    docResponseStatuses.put(resp.request(), resp.status());
                 }
             } catch (RuntimeException ignored) {
                 // response object may be gone; ignore
@@ -359,11 +378,13 @@ public final class PlaywrightSsoClient implements AutoCloseable {
     /** Navigates to the console's login endpoint, which redirects to the (multi-option) login page. */
     public void openConsoleLoginPage(String consoleContext) {
         page.navigate(consoleEntryUrl(consoleContext),
-                new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-        page.waitForLoadState();
+                new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED)
+                        .setTimeout(SERVER_BACKED_WAIT_MS));
+        page.waitForLoadState(com.microsoft.playwright.options.LoadState.LOAD,
+                new Page.WaitForLoadStateOptions().setTimeout(SERVER_BACKED_WAIT_MS));
         if ("devportal".equals(consoleContext)) {
             page.waitForURL("**/authenticationendpoint/login.do**",
-                    new Page.WaitForURLOptions().setTimeout(30000));
+                    new Page.WaitForURLOptions().setTimeout(SERVER_BACKED_WAIT_MS));
             settle();
         }
     }
@@ -456,7 +477,7 @@ public final class PlaywrightSsoClient implements AutoCloseable {
     public void authenticateWithLocalAuthenticator(String username, String password) {
         try {
             page.waitForSelector("input[type=password]",
-                    new Page.WaitForSelectorOptions().setTimeout(25000));
+                    new Page.WaitForSelectorOptions().setTimeout(SERVER_BACKED_WAIT_MS));
         } catch (com.microsoft.playwright.TimeoutError e) {
             assertNot17744();
             throw new AssertionError("the console's local credential form never appeared on the multi-option "
@@ -557,7 +578,8 @@ public final class PlaywrightSsoClient implements AutoCloseable {
      */
     public void selectTenant(String tenantDomain) {
         try {
-            page.waitForURL("**/select-tenant/**", new Page.WaitForURLOptions().setTimeout(30000));
+            page.waitForURL("**/select-tenant/**",
+                    new Page.WaitForURLOptions().setTimeout(SERVER_BACKED_WAIT_MS));
         } catch (com.microsoft.playwright.TimeoutError e) {
             assertNot17744();
             throw new AssertionError("the multi-tenant broker never served its tenant-selection page, so no "
@@ -571,7 +593,7 @@ public final class PlaywrightSsoClient implements AutoCloseable {
             // ATTACHED, not the default VISIBLE: an <option> inside a <select> is never "visible", so waiting on
             // visibility times out even once the tenant is listed.
             page.waitForSelector("#tenantIdentifier option[value='" + tenantDomain + "']",
-                    new Page.WaitForSelectorOptions().setTimeout(30000)
+                    new Page.WaitForSelectorOptions().setTimeout(SERVER_BACKED_WAIT_MS)
                             .setState(com.microsoft.playwright.options.WaitForSelectorState.ATTACHED));
         } catch (com.microsoft.playwright.TimeoutError e) {
             throw new AssertionError("the broker's tenant-selection page never offered tenant '" + tenantDomain
@@ -612,8 +634,8 @@ public final class PlaywrightSsoClient implements AutoCloseable {
         // wait is satisfied by the page the click started from, or by the page APIM falls back to when the IS
         // rejects the authorization request - and the federated credentials would be typed into APIM instead.
         try {
-            page.waitForURL(url -> url.startsWith(EXTERNAL_IS_BASE),
-                    new Page.WaitForURLOptions().setTimeout(25000));
+            page.waitForURL(url -> url.startsWith(externalIsBase()),
+                    new Page.WaitForURLOptions().setTimeout(SERVER_BACKED_WAIT_MS));
         } catch (com.microsoft.playwright.TimeoutError e) {
             assertNot17744();
             throw new AssertionError("the browser never reached the external IS login page after selecting the "
@@ -621,7 +643,7 @@ public final class PlaywrightSsoClient implements AutoCloseable {
         }
         try {
             page.waitForSelector("input[type=password]",
-                    new Page.WaitForSelectorOptions().setTimeout(25000));
+                    new Page.WaitForSelectorOptions().setTimeout(SERVER_BACKED_WAIT_MS));
         } catch (com.microsoft.playwright.TimeoutError e) {
             assertNot17744(); // if the redirect hit a /commonauth 400, surface #17744 with a clear message
             throw new AssertionError("the external IS login form never appeared after selecting the IdP. "
@@ -640,7 +662,7 @@ public final class PlaywrightSsoClient implements AutoCloseable {
     private void settle() {
         try {
             page.waitForLoadState(com.microsoft.playwright.options.LoadState.LOAD,
-                    new Page.WaitForLoadStateOptions().setTimeout(15000));
+                    new Page.WaitForLoadStateOptions().setTimeout(SERVER_BACKED_WAIT_MS));
         } catch (RuntimeException ignored) {
             // mid-redirect / slow chain — the explicit selector/cookie waits downstream are the real gates
         }
@@ -654,14 +676,14 @@ public final class PlaywrightSsoClient implements AutoCloseable {
     public void assertLandedInConsole(String consoleContext) {
         // The federated redirect chain + SPA callback are asynchronous; poll the cookie store (safe to read
         // while the page navigates, unlike page.content()) until the console back-end issues the session cookie.
-        if (!waitForAccessTokenCookie(consoleContext, 30000)) {
+        if (!waitForAccessTokenCookie(consoleContext, SERVER_BACKED_WAIT_MS)) {
             throw new AssertionError("did not land authenticated in the '" + consoleContext + "' console — it "
-                    + "issued no session token cookie of its own within 30s (the federated auth / JIT / token "
-                    + "exchange did not complete). " + pageDiagnostic());
+                    + "issued no session token cookie of its own within " + SERVER_BACKED_WAIT_MS
+                    + " ms (the federated auth / JIT / token exchange did not complete). " + pageDiagnostic());
         }
         // The token cookie can be issued by the callback before the browser finishes its final SPA navigation.
         // Do not let the next step start a second navigation while that callback is still redirecting.
-        waitForAuthenticatedConsoleRoute(consoleContext, 30000);
+        waitForAuthenticatedConsoleRoute(consoleContext, SERVER_BACKED_WAIT_MS);
         awaitUnchangedConsoleSession(consoleContext);
     }
 
@@ -691,7 +713,7 @@ public final class PlaywrightSsoClient implements AutoCloseable {
     /** Polls the cookie store until an {@code AM_ACC_TOKEN…} cookie appears or the timeout elapses. */
     private boolean waitForAccessTokenCookie(String consoleContext, int timeoutMs) {
         long deadline = System.currentTimeMillis() + timeoutMs;
-        // CHECKSTYLE:OFF deadlineLoop - browser cookie-store poll (Playwright); Utils.retryUntil is HTTP-only, N/A here
+        // CHECKSTYLE:OFF deadlineLoop - browser cookie-store poll; page.waitForTimeout keeps browser events flowing
         while (System.currentTimeMillis() < deadline) {
             // CHECKSTYLE:ON
             if (hasAccessTokenCookie(consoleContext)) {
@@ -727,19 +749,29 @@ public final class PlaywrightSsoClient implements AutoCloseable {
         trailMarkAtConsoleOpen = docTrail.size();
         try {
             page.navigate(consoleEntryUrl(consoleContext),
-                    new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-            page.waitForLoadState(com.microsoft.playwright.options.LoadState.NETWORKIDLE);
+                    new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED)
+                            .setTimeout(SERVER_BACKED_WAIT_MS));
+            page.waitForLoadState(com.microsoft.playwright.options.LoadState.NETWORKIDLE,
+                    new Page.WaitForLoadStateOptions().setTimeout(SERVER_BACKED_WAIT_MS));
         } catch (PlaywrightException e) {
             // A post-logout console open is expected to redirect through the authentication endpoint. Chromium
             // can report ERR_ABORTED when that redirect replaces the document while navigate() is waiting for
             // DOMContentLoaded. The document response trail still records the redirect and is what the fresh-login
             // assertion evaluates; unrelated navigation failures must remain visible to the test.
             if (!isRedirectAborted(e)) {
+                try {
+                    snap("console-navigation-failed");
+                    dumpDiagnostics("console-navigation-failed");
+                    log.warn("[SSO] console '" + consoleContext + "' navigation failed: " + pageDiagnostic(), e);
+                } catch (RuntimeException diagnosticError) {
+                    log.warn("[SSO] could not collect diagnostics for failed navigation to console '"
+                            + consoleContext + "': " + diagnosticError.getMessage(), diagnosticError);
+                }
                 throw e;
             }
             log.info("[SSO] console '" + consoleContext
                     + "' navigation was interrupted by a redirect; waiting for the redirect chain to settle");
-            waitForConsoleNavigationOutcome(consoleContext, 30000);
+            waitForConsoleNavigationOutcome(consoleContext, SERVER_BACKED_WAIT_MS);
         }
     }
 
@@ -763,14 +795,16 @@ public final class PlaywrightSsoClient implements AutoCloseable {
             trailMarkAtConsoleOpen = docTrail.size();
             try {
                 page.navigate(consoleEntryUrl("admin"),
-                        new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-                page.waitForLoadState(com.microsoft.playwright.options.LoadState.NETWORKIDLE);
+                        new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED)
+                                .setTimeout(SERVER_BACKED_WAIT_MS));
+                page.waitForLoadState(com.microsoft.playwright.options.LoadState.NETWORKIDLE,
+                        new Page.WaitForLoadStateOptions().setTimeout(SERVER_BACKED_WAIT_MS));
             } catch (PlaywrightException retryFailure) {
                 if (!isRedirectAborted(retryFailure)) {
                     throw retryFailure;
                 }
                 try {
-                    waitForConsoleNavigationOutcome("admin", 30000);
+                    waitForConsoleNavigationOutcome("admin", SERVER_BACKED_WAIT_MS);
                 } catch (AssertionError secondAttempt) {
                     throw adminNavigationRecoveryFailure(firstAttempt, secondAttempt);
                 }
@@ -924,11 +958,17 @@ public final class PlaywrightSsoClient implements AutoCloseable {
      * which leaves the session intact and makes a logout assertion look like a product failure.
      */
     public void logoutFromConsole(String consoleContext) {
+        // A console SPA left on the page keeps checking its session and starts its own navigation while the logout
+        // redirects are in flight, so it is unloaded first.
+        leaveCurrentConsole();
         int mark = docTrail.size();
+        int requestMark = docRequests.size();
         try {
             page.navigate(apimInternal + "/" + consoleContext + "/services/logout",
-                    new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-            page.waitForLoadState(com.microsoft.playwright.options.LoadState.NETWORKIDLE);
+                    new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED)
+                            .setTimeout(SERVER_BACKED_WAIT_MS));
+            page.waitForLoadState(com.microsoft.playwright.options.LoadState.NETWORKIDLE,
+                    new Page.WaitForLoadStateOptions().setTimeout(SERVER_BACKED_WAIT_MS));
         } catch (PlaywrightException e) {
             // Federated logout replaces the current document several times (APIM -> resident IS -> external IdP ->
             // APIM callback). Chromium can report ERR_ABORTED when one redirect replaces the document while
@@ -939,13 +979,17 @@ public final class PlaywrightSsoClient implements AutoCloseable {
             }
             log.info("[SSO] '" + consoleContext
                     + "' logout navigation was interrupted by a redirect; waiting for its callback");
-            waitForLogoutNavigationOutcome(consoleContext, mark, 30000);
+            waitForLogoutNavigationOutcome(consoleContext, mark, SERVER_BACKED_WAIT_MS);
         }
         settle();
         // Fail HERE if the logout endpoint did not answer. Otherwise the session simply survives and the residue
         // assertions below report a global-logout failure, which reads as a product defect rather than a bad URL.
         java.util.List<String> all = new java.util.ArrayList<>(docTrail);
         lastLogoutHops = new java.util.ArrayList<>(all.subList(Math.min(mark, all.size()), all.size()));
+        lastLogoutRequests = logoutDocumentRequestsSince(requestMark);
+        for (String request : lastLogoutRequests) {
+            log.info("[SSO-LOGOUT] " + request);
+        }
         for (String hop : lastLogoutHops) {
             if (hop.contains("/services/logout") && !hop.startsWith("2") && !hop.startsWith("3")) {
                 throw new AssertionError("the '" + consoleContext + "' console logout endpoint did not answer: "
@@ -967,7 +1011,7 @@ public final class PlaywrightSsoClient implements AutoCloseable {
             if (all.subList(from, all.size()).stream().anyMatch(hop -> hop.contains(callback))) {
                 try {
                     page.waitForLoadState(com.microsoft.playwright.options.LoadState.LOAD,
-                            new Page.WaitForLoadStateOptions().setTimeout(5000));
+                            new Page.WaitForLoadStateOptions().setTimeout(SERVER_BACKED_WAIT_MS));
                 } catch (RuntimeException ignored) {
                     // The callback itself is the terminal redirect evidence; downstream assertions validate the
                     // callback and session state, so a late load-state notification is not a separate failure.
@@ -1000,7 +1044,7 @@ public final class PlaywrightSsoClient implements AutoCloseable {
         boolean returnedThroughCallback = lastLogoutHops.stream().anyMatch(hop -> hop.contains(callback));
         if (!returnedThroughCallback) {
             throw new AssertionError("the '" + consoleContext + "' logout did not return through its callback '"
-                    + callback + "': " + pageDiagnostic());
+                    + callback + "'. Logout document requests: " + lastLogoutRequests + ". " + pageDiagnostic());
         }
         log.info("[SSO] logout returned through '" + callback + "'");
     }
@@ -1085,6 +1129,74 @@ public final class PlaywrightSsoClient implements AutoCloseable {
     }
 
     /**
+     * Asserts single logout ended the external Identity Server's session too: no {@code commonAuthId} survives
+     * on the host the Identity Server scopes its cookies to, at ANY path.
+     *
+     * <p>{@link #assertNoSessionCookieResidue()} reads only the cookies sent to APIM's root, so it cannot see this
+     * one: the Identity Server sets it under its own host, and a tenant's session under {@code /t/<tenant>/}.
+     * When that host is APIM's own ({@code localhost} on both), the cookies of the two servers are one set, and
+     * this reads all of them.
+     */
+    public void assertNoIdentityServerSessionCookie() {
+        String isHost = URI.create(isAdvertised).getHost();
+        java.util.List<String> residue = new java.util.ArrayList<>();
+        for (Cookie c : context.cookies()) {
+            String domain = c.domain == null ? "" : c.domain.startsWith(".") ? c.domain.substring(1) : c.domain;
+            if (domain.equalsIgnoreCase(isHost) && IS_SESSION_COOKIE.equals(c.name)
+                    && c.value != null && !c.value.isBlank()) {
+                residue.add(c.name + " (path " + c.path + ")");
+            }
+        }
+        if (!residue.isEmpty()) {
+            throw new AssertionError("single logout left the identity server's session cookie on '" + isHost
+                    + "': " + residue + " — the browser still holds the external session cookie, so the logout "
+                    + "did not clear the identity server's session. "
+                    + "Logout document requests: " + lastLogoutRequests);
+        }
+        log.info("[SSO] no identity server session cookie remains on '" + isHost + "' after logout");
+    }
+
+    /**
+     * Asserts the external Identity Server itself demanded credentials once the broker handed it the login.
+     *
+     * <p>API Manager serving its own login page after a logout proves only that API Manager's sessions ended;
+     * a surviving Identity Server session is invisible there. It shows up only once the flow reaches the
+     * Identity Server, which then signs the user straight back into the console instead of asking for a
+     * password. So this follows the flow to whichever comes first, the Identity Server's login page or an
+     * authenticated console, and requires the former.
+     */
+    public void assertIdentityServerDemandsCredentials() {
+        try {
+            page.waitForURL(url -> isIdentityServerLoginPage(url) || isAnyAuthenticatedConsoleRoute(url),
+                    new Page.WaitForURLOptions().setTimeout(30000));
+        } catch (com.microsoft.playwright.TimeoutError e) {
+            throw new AssertionError("the login through the broker reached neither the identity server's login "
+                    + "page (" + isAdvertised + ") nor a console within 30s. " + pageDiagnostic());
+        }
+        if (!isIdentityServerLoginPage(page.url())) {
+            throw new AssertionError("the identity server did NOT ask for credentials: it still held the user's "
+                    + "session from before the logout and signed them straight back in, landing on "
+                    + shortUrl(page.url()) + ". The logout never reached the identity server. trail:" + trail());
+        }
+        try {
+            page.waitForSelector("input[type=password]", new Page.WaitForSelectorOptions().setTimeout(25000));
+        } catch (com.microsoft.playwright.TimeoutError e) {
+            throw new AssertionError("the identity server served its login page but no credential form. "
+                    + pageDiagnostic());
+        }
+        log.info("[SSO] the identity server demands credentials at " + shortUrl(page.url()));
+    }
+
+    private boolean isIdentityServerLoginPage(String url) {
+        return url.startsWith(isAdvertised + "/") && url.contains(LOGIN_PAGE_PATH);
+    }
+
+    private boolean isAnyAuthenticatedConsoleRoute(String url) {
+        return url.startsWith(apimInternal + "/") && (isAuthenticatedConsoleRoute("publisher", url)
+                || isAuthenticatedConsoleRoute("admin", url) || isAuthenticatedConsoleRoute("devportal", url));
+    }
+
+    /**
      * Asserts the SSO open did NOT re-prompt for credentials.
      *
      * <p>Checked two ways, because the end state alone is not enough. A login page served part-way through the
@@ -1123,7 +1235,8 @@ public final class PlaywrightSsoClient implements AutoCloseable {
      */
     public String createRestApi(String name, String context, String version, String endpoint) {
         page.navigate(apimInternal + "/publisher/apis/create/rest",
-                new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+                new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED)
+                        .setTimeout(SERVER_BACKED_WAIT_MS));
         awaitPageElement(page.getByTestId("default-api-form"), "the Create API form", "create-form-missing");
         try {
             // Uniqueness callbacks aggregate the API inputs captured on blur. Name is validated last, with all
@@ -1148,14 +1261,16 @@ public final class PlaywrightSsoClient implements AutoCloseable {
                     + pageDiagnostic());
         }
         try {
-            clickAndAwaitWriteResponse(create, "Create API", "POST", "/publisher/v4/apis", 30000);
+            clickAndAwaitWriteResponse(create, "Create API", "POST", "/publisher/v4/apis",
+                    SERVER_BACKED_WAIT_MS);
         } catch (RuntimeException | AssertionError e) {
             snap("create-api-no-response");
             dumpDiagnostics("create-api-no-response");
             throw e;
         }
         try {
-            page.waitForURL("**/publisher/apis/*/overview**", new Page.WaitForURLOptions().setTimeout(15000));
+            page.waitForURL("**/publisher/apis/*/overview**",
+                    new Page.WaitForURLOptions().setTimeout(SERVER_BACKED_WAIT_MS));
         } catch (RuntimeException e) {
             snap("create-api-no-navigation");
             dumpDiagnostics("create-api-no-navigation");
@@ -1179,7 +1294,7 @@ public final class PlaywrightSsoClient implements AutoCloseable {
             return "POST".equals(candidate.request().method())
                     && "/api/am/publisher/v4/apis/validate".equals(url.getPath()) && url.getQuery() != null
                     && java.util.Arrays.asList(url.getQuery().split("&")).contains(query);
-        }, new Page.WaitForResponseOptions().setTimeout(PAGE_READY_TIMEOUT_MS),
+        }, new Page.WaitForResponseOptions().setTimeout(SERVER_BACKED_WAIT_MS),
                 () -> fillAndBlur("input[name=" + field + "]", value));
         String failure = response.finished();
         if (failure != null || response.status() != 404) {
@@ -1204,10 +1319,11 @@ public final class PlaywrightSsoClient implements AutoCloseable {
      */
     public void deployApi() {
         page.navigate(apimInternal + "/publisher/apis/" + currentApiId + "/deployments",
-                new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+                new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED)
+                        .setTimeout(SERVER_BACKED_WAIT_MS));
         Locator deploy = page.locator("#deploy-btn");
         awaitPageElement(deploy, "the Deploy button", "deploy-btn-missing");
-        if (!waitForEnabled(deploy, 30000)) {
+        if (!waitForEnabled(deploy, SERVER_BACKED_WAIT_MS)) {
             snap("deploy-btn-disabled");
             dumpDiagnostics("deploy-btn-disabled");
             throw new AssertionError("the Deploy button never enabled (the API likely has no production "
@@ -1218,7 +1334,8 @@ public final class PlaywrightSsoClient implements AutoCloseable {
         com.microsoft.playwright.Response resp;
         try {
             resp = clickAndAwaitWriteResponse(deploy, "Deploy", "POST",
-                    "/publisher/v4/apis/" + currentApiId + "/revisions", "/deploy-revision", 45000);
+                    "/publisher/v4/apis/" + currentApiId + "/revisions", "/deploy-revision",
+                    SERVER_BACKED_WAIT_MS);
         } catch (RuntimeException | AssertionError e) {
             snap("deploy-no-call");
             dumpDiagnostics("deploy-no-call");
@@ -1233,17 +1350,19 @@ public final class PlaywrightSsoClient implements AutoCloseable {
      */
     public void publishApi() {
         page.navigate(apimInternal + "/publisher/apis/" + currentApiId + "/lifecycle",
-                new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+                new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED)
+                        .setTimeout(SERVER_BACKED_WAIT_MS));
         Locator publish = page.locator("[data-testid=Publish-btn]");
         awaitPageElement(publish, "the Publish button", "publish-btn-missing");
-        if (!waitForEnabled(publish, 20000)) {
+        if (!waitForEnabled(publish, SERVER_BACKED_WAIT_MS)) {
             snap("publish-btn-disabled");
             throw new AssertionError("the Publish button never enabled. " + pageDiagnostic());
         }
         // The publish POSTs .../change-lifecycle?action=Publish — wait for that as the deterministic success signal.
         com.microsoft.playwright.Response resp;
         try {
-            resp = clickAndAwaitWriteResponse(publish, "Publish", "POST", "/change-lifecycle", 45000);
+            resp = clickAndAwaitWriteResponse(publish, "Publish", "POST", "/change-lifecycle",
+                    SERVER_BACKED_WAIT_MS);
         } catch (RuntimeException | AssertionError e) {
             snap("publish-no-call");
             dumpDiagnostics("publish-no-call");
@@ -1259,18 +1378,19 @@ public final class PlaywrightSsoClient implements AutoCloseable {
      */
     public void redeployApi() {
         page.navigate(apimInternal + "/publisher/apis/" + currentApiId + "/deployments",
-                new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+                new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED)
+                        .setTimeout(SERVER_BACKED_WAIT_MS));
         awaitUnchangedConsoleSession("publisher");
         Locator dnr = page.getByRole(AriaRole.BUTTON,
                 new Page.GetByRoleOptions().setName("Deploy New Revision"));
         try {
-            dnr.waitFor(new Locator.WaitForOptions().setTimeout(PAGE_READY_TIMEOUT_MS));
+            dnr.waitFor(new Locator.WaitForOptions().setTimeout(SERVER_BACKED_WAIT_MS));
         } catch (RuntimeException e) {
             snap("redeploy-no-button");
             throw new AssertionError("'Deploy New Revision' not found on the deployments page (did the admin→"
                     + "publisher round-trip land unauthenticated?). " + pageDiagnostic(), e);
         }
-        if (!waitForEnabled(dnr, 20000)) {
+        if (!waitForEnabled(dnr, SERVER_BACKED_WAIT_MS)) {
             snap("redeploy-new-revision-disabled");
             dumpDiagnostics("redeploy-new-revision-disabled");
             throw new AssertionError("'Deploy New Revision' stayed disabled. " + pageDiagnostic());
@@ -1283,14 +1403,14 @@ public final class PlaywrightSsoClient implements AutoCloseable {
         try {
             clickOnce(dnr, "Deploy New Revision");
             try {
-                confirm.waitFor(new Locator.WaitForOptions().setTimeout(PAGE_READY_TIMEOUT_MS));
+                confirm.waitFor(new Locator.WaitForOptions().setTimeout(SERVER_BACKED_WAIT_MS));
             } catch (RuntimeException e) {
                 snap("redeploy-dialog-missing");
                 dumpDiagnostics("redeploy-dialog-missing");
                 throw new AssertionError("The Deploy New Revision dialog did not open. " + pageDiagnostic(), e);
             }
             try {
-                defaultGateway.waitFor(new Locator.WaitForOptions().setTimeout(PAGE_READY_TIMEOUT_MS));
+                defaultGateway.waitFor(new Locator.WaitForOptions().setTimeout(SERVER_BACKED_WAIT_MS));
             } catch (RuntimeException e) {
                 snap("redeploy-default-gateway-missing");
                 dumpDiagnostics("redeploy-default-gateway-missing");
@@ -1311,7 +1431,8 @@ public final class PlaywrightSsoClient implements AutoCloseable {
             log.info("[SSO-DIAG] redeploy dialog ready to submit: "
                     + redeployUiDiagnostic(dialog, defaultGateway, confirm));
             com.microsoft.playwright.Response resp = clickAndAwaitWriteResponse(confirm, "Redeploy API", "POST",
-                    "/publisher/v4/apis/" + currentApiId + "/revisions", "/deploy-revision", 45000);
+                    "/publisher/v4/apis/" + currentApiId + "/revisions", "/deploy-revision",
+                    SERVER_BACKED_WAIT_MS);
             log.info("[SSO-WORK] redeployed API id=" + currentApiId + " (deploy-revision " + resp.status() + ")");
         } catch (RuntimeException | AssertionError e) {
             snap("redeploy-no-call");
@@ -1325,7 +1446,7 @@ public final class PlaywrightSsoClient implements AutoCloseable {
         try {
             page.waitForFunction("prefix => location.pathname.startsWith(prefix)"
                             + " && window.__ssoOidcSessionStatus === 'unchanged'", "/" + consoleContext + "/",
-                    new Page.WaitForFunctionOptions().setTimeout(PAGE_READY_TIMEOUT_MS));
+                    new Page.WaitForFunctionOptions().setTimeout(SERVER_BACKED_WAIT_MS));
         } catch (RuntimeException e) {
             snap("console-session-not-current");
             dumpDiagnostics("console-session-not-current");
@@ -1587,7 +1708,8 @@ public final class PlaywrightSsoClient implements AutoCloseable {
     public int changeApiProviderViaAdminSession(String apiId, String newProvider) {
         // Make the Admin console the active context so its split-token cookies are present/fresh.
         page.navigate(apimInternal + "/admin/",
-                new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+                new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED)
+                        .setTimeout(SERVER_BACKED_WAIT_MS));
         settle();
         String part1 = consoleTokenPart1("/admin");
         if (part1 == null) {
@@ -1714,7 +1836,8 @@ public final class PlaywrightSsoClient implements AutoCloseable {
      */
     public String createDevportalApp(String appName) {
         page.navigate(apimInternal + "/devportal/applications/create?tenant=" + devportalTenant,
-                new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+                new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED)
+                        .setTimeout(SERVER_BACKED_WAIT_MS));
         awaitPageElement(page.locator("input[name=name]"), "the application name field", "dp-app-form-missing");
         // The form enables SAVE before it has loaded its application tiers and attributes, and its save handler
         // reads the attribute list without a null check, so a SAVE in that window fails client-side and sends
@@ -1722,7 +1845,8 @@ public final class PlaywrightSsoClient implements AutoCloseable {
         // means the form is ready.
         try {
             page.waitForFunction("() => { const tier = document.querySelector('input[name=throttlingPolicy]');"
-                    + " return !!(tier && tier.value); }", null, new Page.WaitForFunctionOptions().setTimeout(30000));
+                    + " return !!(tier && tier.value); }", null,
+                    new Page.WaitForFunctionOptions().setTimeout(SERVER_BACKED_WAIT_MS));
         } catch (RuntimeException e) {
             snap("dp-app-form-not-ready");
             throw new AssertionError("the DevPortal application form never loaded its application tiers. "
@@ -1743,7 +1867,7 @@ public final class PlaywrightSsoClient implements AutoCloseable {
         com.microsoft.playwright.Response resp;
         try {
             resp = clickAndAwaitWriteResponse(save, "DevPortal application SAVE", "POST",
-                    "/devportal/v3/applications", 30000);
+                    "/devportal/v3/applications", SERVER_BACKED_WAIT_MS);
         } catch (RuntimeException | AssertionError e) {
             snap("dp-app-no-call");
             dumpDiagnostics("dp-app-no-call");
@@ -1767,7 +1891,7 @@ public final class PlaywrightSsoClient implements AutoCloseable {
             // Fall back to the overview URL the app routes to after save.
             try {
                 page.waitForURL("**/devportal/applications/*/overview**",
-                        new Page.WaitForURLOptions().setTimeout(15000));
+                        new Page.WaitForURLOptions().setTimeout(SERVER_BACKED_WAIT_MS));
                 currentAppId = appIdFromUrl(page.url());
             } catch (RuntimeException ignored) {
                 // leave null; asserted below
@@ -1793,17 +1917,18 @@ public final class PlaywrightSsoClient implements AutoCloseable {
      */
     public void subscribeAppToApi(String apiId, String appName) {
         page.navigate(apimInternal + "/devportal/apis/" + apiId + "/credentials?tenant=" + devportalTenant,
-                new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+                new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED)
+                        .setTimeout(SERVER_BACKED_WAIT_MS));
         awaitPageElement(page.locator("#subscribe-to-api-btn"), "the Subscribe button", "dp-subscribe-btn-missing");
         // The "Application" select defaults to DefaultApplication — switch it to OUR app. (The "Business Plan"
         // select already defaults to a valid tier, e.g. Unlimited, so we leave it.) MUI Select is opened by
         // clicking the label-associated combobox, then the matching option is clicked in the popup listbox.
         try {
             Locator appCombo = page.getByLabel("Application", new Page.GetByLabelOptions().setExact(true));
-            appCombo.waitFor(new Locator.WaitForOptions().setTimeout(15000));
+            appCombo.waitFor(new Locator.WaitForOptions().setTimeout(SERVER_BACKED_WAIT_MS));
             clickWhenReady(appCombo, "Application select");
             Locator opt = page.getByRole(AriaRole.OPTION, new Page.GetByRoleOptions().setName(appName));
-            opt.waitFor(new Locator.WaitForOptions().setTimeout(8000));
+            opt.waitFor(new Locator.WaitForOptions().setTimeout(SERVER_BACKED_WAIT_MS));
             clickWhenReady(opt, "app option");
         } catch (RuntimeException e) {
             snap("dp-subscribe-select-fail");
@@ -1814,7 +1939,8 @@ public final class PlaywrightSsoClient implements AutoCloseable {
         waitForEnabled(subscribe, 15000);
         com.microsoft.playwright.Response resp;
         try {
-            resp = clickAndAwaitWriteResponse(subscribe, "Subscribe", "POST", "/devportal/v3/subscriptions", 30000);
+            resp = clickAndAwaitWriteResponse(subscribe, "Subscribe", "POST", "/devportal/v3/subscriptions",
+                    SERVER_BACKED_WAIT_MS);
         } catch (RuntimeException | AssertionError e) {
             snap("dp-subscribe-no-call");
             dumpDiagnostics("dp-subscribe-no-call");
@@ -1838,10 +1964,11 @@ public final class PlaywrightSsoClient implements AutoCloseable {
     public void generateAppKeys() {
         page.navigate(apimInternal + "/devportal/applications/" + currentAppId
                         + "/productionkeys/oauth?tenant=" + devportalTenant,
-                new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+                new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED)
+                        .setTimeout(SERVER_BACKED_WAIT_MS));
         Locator gen = page.locator("#generate-keys");
         awaitPageElement(gen, "the Generate Keys button", "dp-generate-keys-missing");
-        if (!waitForEnabled(gen, 20000)) {
+        if (!waitForEnabled(gen, SERVER_BACKED_WAIT_MS)) {
             snap("dp-generate-keys-disabled");
             dumpDiagnostics("dp-generate-keys-disabled");
             throw new AssertionError("The Generate Keys button never enabled after the key page loaded. "
@@ -1889,9 +2016,11 @@ public final class PlaywrightSsoClient implements AutoCloseable {
                     throw new AssertionError("The Create Secret dialog did not become ready. "
                             + keysDialogDiagnostic(), e);
                 }
-                resp = clickAndAwaitWriteResponse(create, "Create Secret", "POST", generatePath, 45000);
+                resp = clickAndAwaitWriteResponse(create, "Create Secret", "POST", generatePath,
+                        SERVER_BACKED_WAIT_MS);
             } else {
-                resp = clickAndAwaitWriteResponse(gen, "Generate Keys", "POST", generatePath, 45000);
+                resp = clickAndAwaitWriteResponse(gen, "Generate Keys", "POST", generatePath,
+                        SERVER_BACKED_WAIT_MS);
             }
         } catch (RuntimeException | AssertionError e) {
             snap("dp-keys-no-call");
@@ -2036,28 +2165,39 @@ public final class PlaywrightSsoClient implements AutoCloseable {
         }
         String accessToken = new org.json.JSONObject(tokenBody).getString("access_token");
         String url = "https://localhost:8243" + context + "/" + version + resourcePath;
-        // A freshly (re)deployed API takes a moment to become routable at the gateway — retry until 200 or timeout.
-        int status = 0;
-        String body = "";
-        long deadline = System.currentTimeMillis() + 40000;
-        // CHECKSTYLE:OFF deadlineLoop - poll the gateway for invoke-propagation via page.request; not an HTTP retry loop
-        while (System.currentTimeMillis() < deadline) {
-            // CHECKSTYLE:ON
-            APIResponse inv = page.request().get(url,
-                    RequestOptions.create().setHeader("Authorization", "Bearer " + accessToken));
-            status = inv.status();
-            body = safeText(inv).replaceAll("\\s+", " ").trim();
-            if (status == 200) {
-                break;
-            }
-            try {
-                page.waitForTimeout(2500);
-            } catch (RuntimeException e) {
-                break;
-            }
+        // A freshly (re)deployed API takes a moment to become routable at the gateway. The request goes through the
+        // browser's request context so it reaches the gateway via the browser proxy.
+        long pollStart = System.currentTimeMillis();
+        GatewayInvocation last;
+        try {
+            last = Utils.retryUntil(SERVER_BACKED_WAIT_MS, () -> {
+                try {
+                    APIResponse inv = page.request().get(url,
+                            RequestOptions.create().setHeader("Authorization", "Bearer " + accessToken));
+                    return new GatewayInvocation(inv.status(), safeText(inv).replaceAll("\\s+", " ").trim());
+                } catch (PlaywrightException transportFailure) {
+                    throw new java.io.IOException("gateway request failed: " + transportFailure.getMessage(),
+                            transportFailure);
+                }
+            }, invocation -> invocation.status() == 200);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("interrupted while invoking " + url, e);
         }
-        log.info("[SSO-WORK] invoke " + url + " -> status=" + status + " body=" + body);
-        return status;
+        if (last == null) {
+            throw new AssertionError("no response from the gateway for " + url
+                    + " within the propagation window; every attempt failed at the transport level.");
+        }
+        if (last.status() == 401) {
+            Utils.logAuthRejection("SSO application invocation of " + url, null, accessToken, last.status(),
+                    last.body(), System.currentTimeMillis() - pollStart);
+        }
+        log.info("[SSO-WORK] invoke " + url + " -> status=" + last.status() + " body=" + last.body());
+        return last.status();
+    }
+
+    /** One gateway invocation's outcome: the status and a shortened, whitespace-collapsed body. */
+    private record GatewayInvocation(int status, String body) {
     }
 
     private static String safeText(APIResponse r) {
@@ -2076,11 +2216,11 @@ public final class PlaywrightSsoClient implements AutoCloseable {
      */
     private void awaitPageElement(Locator element, String what, String label) {
         try {
-            element.waitFor(new Locator.WaitForOptions().setTimeout(PAGE_READY_TIMEOUT_MS));
+            element.waitFor(new Locator.WaitForOptions().setTimeout(SERVER_BACKED_WAIT_MS));
         } catch (RuntimeException e) {
             snap(label);
             dumpDiagnostics(label);
-            throw new AssertionError(what + " did not appear within " + PAGE_READY_TIMEOUT_MS + " ms. "
+            throw new AssertionError(what + " did not appear within " + SERVER_BACKED_WAIT_MS + " ms. "
                     + pageDiagnostic(), e);
         }
     }
@@ -2099,12 +2239,25 @@ public final class PlaywrightSsoClient implements AutoCloseable {
      * first leg) is on APIM's host, so the host prefix keeps the two apart. Fails if the browser never got there.
      */
     public String externalAuthorizeRequestUrl() {
-        com.microsoft.playwright.Request authorize = firstDocRequest(u -> u.startsWith(EXTERNAL_IS_AUTHORIZE), 0);
+        com.microsoft.playwright.Request authorize = firstDocRequest(u -> u.startsWith(externalIsAuthorize()), 0);
         if (authorize == null) {
             throw new AssertionError("the browser never reached the external IS authorize endpoint "
-                    + EXTERNAL_IS_AUTHORIZE + ". " + pageDiagnostic());
+                    + externalIsAuthorize() + ". " + pageDiagnostic());
         }
         return authorize.url();
+    }
+
+    /**
+     * The external IS as the browser reaches it: the origin it advertises ({@code https://wso2is:9443/}, or
+     * APIM's own host on another port when the block puts it there), tunnelled by the CONNECT proxy.
+     */
+    private String externalIsBase() {
+        return isAdvertised + "/";
+    }
+
+    /** The external IS's authorize endpoint as the APIM-side OIDC IdP is registered with it. */
+    private String externalIsAuthorize() {
+        return externalIsBase() + "oauth2/authorize";
     }
 
     /**
@@ -2113,8 +2266,8 @@ public final class PlaywrightSsoClient implements AutoCloseable {
      * 4.1.2.1 delivers it to the client's redirect_uri, APIM's {@code /commonauth}). Waits up to
      * {@code timeoutMs} for the redirect chain to get there; null if no error response arrived.
      */
-    public String externalAuthorizeErrorResponseUrl(int timeoutMs) {
-        com.microsoft.playwright.Request error = externalAuthorizeErrorRequest(timeoutMs);
+    public String externalAuthorizeErrorResponseUrl() {
+        com.microsoft.playwright.Request error = externalAuthorizeErrorRequest(SERVER_BACKED_WAIT_MS);
         return error == null ? null : error.url();
     }
 
@@ -2122,7 +2275,7 @@ public final class PlaywrightSsoClient implements AutoCloseable {
         String authorize = externalAuthorizeRequestUrl();
         int from = firstDocRequestIndex(u -> u.equals(authorize), 0) + 1;
         long deadline = System.currentTimeMillis() + timeoutMs;
-        // CHECKSTYLE:OFF deadlineLoop - browser request-trail poll (Playwright); Utils.retryUntil is HTTP-only, N/A here
+        // CHECKSTYLE:OFF deadlineLoop - browser request-trail poll; page.waitForTimeout keeps browser events flowing
         while (true) {
             // CHECKSTYLE:ON
             com.microsoft.playwright.Request error = firstDocRequest(u -> Utils.queryParam(u, "error") != null, from);
@@ -2142,7 +2295,7 @@ public final class PlaywrightSsoClient implements AutoCloseable {
      * and no {@code AM_ACC_TOKEN} part-1 cookie exists at the console's path.
      */
     public void assertNoConsoleSession(String consoleContext) {
-        awaitErrorCallbackOutcome(30000);
+        awaitErrorCallbackOutcome(SERVER_BACKED_WAIT_MS);
         if (hasAccessTokenCookie(consoleContext)) {
             throw new AssertionError("the '" + consoleContext + "' console issued a session token cookie although "
                     + "the federated authentication was expected to fail. " + pageDiagnostic());
@@ -2162,7 +2315,7 @@ public final class PlaywrightSsoClient implements AutoCloseable {
                     + "federated callback to check for a console session. " + pageDiagnostic());
         }
         long deadline = System.currentTimeMillis() + timeoutMs;
-        // CHECKSTYLE:OFF deadlineLoop - browser redirect-chain poll (Playwright); Utils.retryUntil is HTTP-only, N/A here
+        // CHECKSTYLE:OFF deadlineLoop - browser redirect-chain poll; page.waitForTimeout keeps browser events flowing
         while (true) {
             // CHECKSTYLE:ON
             while (hop.redirectedTo() != null) {
@@ -2198,6 +2351,31 @@ public final class PlaywrightSsoClient implements AutoCloseable {
             }
         }
         return -1;
+    }
+
+    /** Returns the document request sequence since a logout began without exposing redirect query parameters. */
+    private java.util.List<String> logoutDocumentRequestsSince(int requestMark) {
+        java.util.List<com.microsoft.playwright.Request> requests = new java.util.ArrayList<>(docRequests);
+        java.util.List<String> result = new java.util.ArrayList<>();
+        for (com.microsoft.playwright.Request request : requests.subList(Math.min(requestMark, requests.size()),
+                requests.size())) {
+            // Read the status recorded by the response listener; Request.response() would block on a pending request.
+            Integer status = docResponseStatuses.get(request);
+            result.add(request.method() + " " + safeNavigationUrl(request.url()) + " -> "
+                    + (status != null ? "HTTP " + status : "no response"));
+        }
+        return result;
+    }
+
+    /** Returns a document URL without query parameters that can contain authentication material. */
+    private static String safeNavigationUrl(String url) {
+        try {
+            URI uri = URI.create(url);
+            int port = uri.getPort();
+            return uri.getScheme() + "://" + uri.getHost() + (port < 0 ? "" : ":" + port) + uri.getPath();
+        } catch (RuntimeException e) {
+            return "<unparseable document URL>";
+        }
     }
 
     // ─────────────────────────── helpers ───────────────────────────

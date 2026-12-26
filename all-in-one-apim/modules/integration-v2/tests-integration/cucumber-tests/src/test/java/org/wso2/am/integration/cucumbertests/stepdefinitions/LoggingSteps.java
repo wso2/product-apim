@@ -31,6 +31,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.wso2.am.integration.test.utils.Constants;
 import org.wso2.am.testcontainers.ApimRuntime;
+import org.wso2.am.testcontainers.ContainerLogHistory;
 import org.wso2.carbon.automation.test.utils.http.client.HttpResponse;
 
 import java.io.IOException;
@@ -61,12 +62,9 @@ import java.util.concurrent.atomic.AtomicLong;
  * </ul>
  *
  * <h2>Reading the log files</h2>
- * Legacy held a {@code BufferedReader} open on the log file for the life of the test class and consumed
- * forward from wherever the last read stopped. There is no such handle here (the file is inside the
- * container), so the equivalent is an explicit BYTE OFFSET: a scenario marks the file's current length, does
- * something, and then asserts only over what was appended after that mark. That makes each assertion about
- * the lines THIS scenario provoked and immune to whatever a previous scenario left behind — which matters far
- * more here than it did upstream, because in v2 the container is shared across a block.
+ * A scenario records a boot-scoped position in the container's retained log history, performs an action,
+ * and asserts only over text appended after that position. The mark survives rollover; evidence from an earlier
+ * scenario or boot cannot satisfy it. Separate files and components have separate marks.
  *
  * <h2>On the marker strings</h2>
  * The markers the features match are the literals the product actually emits, not the loose substrings legacy
@@ -100,7 +98,7 @@ public class LoggingSteps {
     private static final String CORRELATION_CONFIG_PATH = "api/am/devops/v0/config/correlation";
     private static final String TENANT_LOGS_PATH = "api/am/devops/v0/tenant-logs/";
 
-    /** Context key prefix under which {@link #iRecordLogFileLength} stores a file's marked length. */
+    /** Context key prefix under which {@link #iRecordLogFileLength} stores a file's marked position. */
     private static final String LOG_MARK_PREFIX = "logFileMark::";
     private static final long LOG_EFFECT_POLL_MILLIS = 1000L;
 
@@ -264,7 +262,7 @@ public class LoggingSteps {
     private LogProbe gatewayLogProbe(String fileName, String marker, String context, String accessToken)
             throws IOException {
 
-        int offset = readLogFile(fileName).length();
+        ContainerLogHistory.Mark mark = container().readGatewayLogHistory(fileName).mark();
         new APIInvocationSteps().invokeApiByContextOnce(context, "GET", accessToken, "");
         HttpResponse response = (HttpResponse) TestContext.get("httpResponse");
         Assert.assertTrue(response != null && response.getResponseCode() == 200,
@@ -272,12 +270,12 @@ public class LoggingSteps {
                         + (response == null ? "no response" : response.getResponseCode() + " / "
                         + response.getData()));
         return new LogProbe(response.getResponseCode(),
-                containsMarker(appendedFromOffset(readLogFile(fileName), offset), marker), 0L);
+                containsMarker(container().readGatewayLogHistory(fileName).since(mark), marker), 0L);
     }
 
     private LogProbe controlPlaneLogProbe(String fileName, String marker) throws IOException {
 
-        int offset = readControlPlaneLogFile(fileName).length();
+        ContainerLogHistory.Mark mark = container().readControlPlaneLogHistory(fileName).mark();
         new PublisherBaseSteps().iRetrieveAllApis();
         HttpResponse response = (HttpResponse) TestContext.get("httpResponse");
         Assert.assertTrue(response != null && response.getResponseCode() == 200,
@@ -285,11 +283,7 @@ public class LoggingSteps {
                         + (response == null ? "no response" : response.getResponseCode() + " / "
                         + response.getData()));
         return new LogProbe(response.getResponseCode(),
-                containsMarker(appendedFromOffset(readControlPlaneLogFile(fileName), offset), marker), 0L);
-    }
-
-    private static String appendedFromOffset(String content, int offset) {
-        return offset <= content.length() ? content.substring(offset) : content;
+                containsMarker(container().readControlPlaneLogHistory(fileName).since(mark), marker), 0L);
     }
 
     private static final class LogProbe {
@@ -398,19 +392,19 @@ public class LoggingSteps {
     // ---------------------------------------------------------------------------------------------
 
     /**
-     * Marks a server log file's current length, so later assertions consider only what is appended after this
+     * Marks a server log file's current end, so later assertions consider only what is appended after this
      * point. The mark is per file name, so a scenario can track correlation.log and api.log independently.
      */
     @When("I mark the current end of the server log file {string}")
     public void iRecordLogFileLength(String fileName) {
-        TestContext.set(LOG_MARK_PREFIX + fileName, readLogFile(fileName).length());
+        TestContext.set(LOG_MARK_PREFIX + fileName, container().readGatewayLogHistory(fileName).mark());
     }
 
     /** Marks a control-plane log for a management-plane assertion. */
     @When("I mark the current end of the control-plane server log file {string}")
     public void iRecordControlPlaneLogFileLength(String fileName) {
         TestContext.set(LOG_MARK_PREFIX + "control-plane::" + fileName,
-                readControlPlaneLogFile(fileName).length());
+                container().readControlPlaneLogHistory(fileName).mark());
     }
 
     /**
@@ -633,6 +627,33 @@ public class LoggingSteps {
     }
 
     /**
+     * Asserts the log file contains {@code marker} ANYWHERE, without requiring a mark.
+     *
+     * <p>The sibling of {@link #logFileShouldGainLine} for a line that was written BEFORE the scenario could
+     * have marked anything — in practice a startup line. {@link #appendedSinceMark} deliberately throws when the
+     * file was never marked, and a mark taken inside the scenario is by definition after boot, so a
+     * "should gain" assertion can never see a boot-time line. Reading the whole file is the only sound way to
+     * assert on one.
+     *
+     * <p>Retried rather than read once: a scenario can start before a late startup line is flushed, and the
+     * shared retry envelope is what every other timing-sensitive read here uses.
+     *
+     * <p>Only for content whose writer is NOT the scenario. When the scenario causes the line, use
+     * {@link #logFileShouldGainLine} — a whole-file match there would also be satisfied by an identical line an
+     * EARLIER scenario provoked, which is exactly the false pass the mark exists to prevent.
+     */
+    @Then("The server log file {string} should contain a line containing {string} within {int} seconds")
+    public void logFileShouldContainLine(String fileName, String marker, int seconds) throws InterruptedException {
+        String expected = Utils.resolveContextPlaceholders(marker);
+        String content = Utils.retryUntil(seconds * 1000L,
+                () -> container().readGatewayLogHistory(fileName).text(),
+                text -> containsMarker(text, expected));
+        Assert.assertTrue(content != null && containsMarker(content, expected),
+                "No line containing '" + expected + "' was found anywhere in " + fileName + " within " + seconds
+                        + "s.");
+    }
+
+    /**
      * Waits out a settle period and then asserts NO line appended after the mark contains {@code marker}.
      *
      * <p>The wait is deliberate and cannot be shortened into a poll: proving absence means giving the server
@@ -720,10 +741,7 @@ public class LoggingSteps {
             throw new IllegalStateException("The end of " + fileName + " was never marked — the scenario must "
                     + "mark it before asserting on what was appended.");
         }
-        String content = readLogFile(fileName);
-        int from = Integer.parseInt(mark.toString());
-        // The file rolls over at 10MB, which resets its length; treat a shrink as "read it all".
-        return from <= content.length() ? content.substring(from) : content;
+        return container().readGatewayLogHistory(fileName).since((ContainerLogHistory.Mark) mark);
     }
 
     private String appendedSinceControlPlaneMark(String fileName) {
@@ -732,20 +750,7 @@ public class LoggingSteps {
             throw new IllegalStateException("The end of the control-plane " + fileName
                     + " was never marked — the scenario must mark it before asserting on what was appended.");
         }
-        String content = readControlPlaneLogFile(fileName);
-        int from = Integer.parseInt(mark.toString());
-        return from <= content.length() ? content.substring(from) : content;
-    }
-
-    private String readLogFile(String fileName) {
-        // Path shape owned by DynamicApimContainer alongside getContainerLog4j2Path(), so the in-container
-        // layout lives in one module; the accessor also validates apim.server.name instead of silently
-        // resolving a path containing "null".
-        return container().readGatewayLogFile(fileName);
-    }
-
-    private String readControlPlaneLogFile(String fileName) {
-        return container().readControlPlaneLogFile(fileName);
+        return container().readControlPlaneLogHistory(fileName).since((ContainerLogHistory.Mark) mark);
     }
 
     private ApimRuntime container() {

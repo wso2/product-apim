@@ -249,7 +249,7 @@ public class BaseSteps {
         json.addProperty("grant_type", "password");
         json.addProperty("username", actor.getUserName());
         json.addProperty("password", actor.getPassword());
-        json.addProperty("scope", "apim:api_view apim:api_create apim:api_publish apim:api_delete apim:api_manage apim:api_import_export apim:api_product_import_export apim:subscription_manage apim:client_certificates_add apim:client_certificates_update apim:shared_scope_manage apim:common_operation_policy_manage apim:policies_import_export apim:api_generate_key apim:gateway_policy_manage apim:mcp_server_create apim:mcp_server_manage apim:mcp_server_publish apim:mcp_server_view apim:mcp_server_delete apim:mcp_server_list_view");
+        json.addProperty("scope", "apim:api_view apim:api_create apim:api_publish apim:api_delete apim:api_manage apim:api_import_export apim:api_product_import_export apim:subscription_manage apim:client_certificates_add apim:client_certificates_update apim:shared_scope_manage apim:common_operation_policy_manage apim:policies_import_export apim:api_generate_key apim:gateway_policy_manage apim:mcp_server_create apim:mcp_server_manage apim:mcp_server_publish apim:mcp_server_view apim:mcp_server_delete apim:mcp_server_list_view apim:llm_provider_read");
 
         HttpResponse response = SimpleHTTPClient.getInstance().doPost(Utils.getAPIMTokenEndpointURL(getBaseUrl()), headers,
             json.toString(), Constants.CONTENT_TYPES.APPLICATION_JSON);
@@ -641,15 +641,24 @@ public class BaseSteps {
     }
 
     /**
-     * Stores a JSON payload in the test context.
+     * Stores a doc-string body in the test context. The body is not parsed, so it may be JSON, XML or plain text.
      *
-     * @param key Context key to store the JSON payload
-     * @param docStringJson JSON payload provided as a doc string
+     * <p>The text expression is the MINTING step {@link #iPutValueInContextAs}'s javadoc points at for a non-JSON
+     * literal: that one is an alias for an existing context key and throws on a literal, deliberately. It exists so a
+     * request body whose CONTENT TYPE is the point — an XML body, a plain-text body — is not described as JSON in
+     * the feature. A doc string rather than a quoted argument so XML needs no escaping.
+     *
+     * <p>Only {@code ${UNIQUE:...}} placeholders are resolved. {@code {{contextKey}}} placeholders are stored
+     * literally.
+     *
+     * @param key Context key to store the body under
+     * @param docStringBody The body, provided as a doc string
      */
     @When("I put the following JSON payload in context as {string}")
-    public void putJsonPayloadInContext(String key, String docStringJson)  {
+    @When("I put the following text in context as {string}")
+    public void putJsonPayloadInContext(String key, String docStringBody)  {
 
-        TestContext.set(Utils.normalizeContextKey(key), Utils.resolvePayloadPlaceholders(docStringJson));
+        TestContext.set(Utils.normalizeContextKey(key), Utils.resolvePayloadPlaceholders(docStringBody));
     }
 
     /**
@@ -665,6 +674,26 @@ public class BaseSteps {
     public void putSizedTextPayloadInContext(int sizeKb, String key) {
 
         TestContext.set(Utils.normalizeContextKey(key), "A".repeat(sizeKb * 1024));
+    }
+
+    /**
+     * Stores a filler text payload of exactly {@code sizeBytes} BYTES in the context. Sibling of
+     * {@link #putSizedTextPayloadInContext} in KB, not a replacement: the analytics {@code payload_size_limit}
+     * boundary is expressed in bytes and is a DROP rather than a truncation, so proving it needs a body one byte
+     * over and one body exactly at the limit — neither of which is expressible in whole KB. Picking the step IS
+     * the statement of which unit the scenario means.
+     *
+     * <p>ASCII filler, so the byte length equals the character length under UTF-8 (the gateway measures
+     * {@code payload.getBytes(StandardCharsets.UTF_8).length}) and a multibyte character cannot silently shift
+     * the body across the boundary.
+     *
+     * @param sizeBytes size of the payload in bytes
+     * @param key       context key to store the payload under
+     */
+    @When("I put a {int} byte text payload in context as {string}")
+    public void putSizedBytesTextPayloadInContext(int sizeBytes, String key) {
+
+        TestContext.set(Utils.normalizeContextKey(key), "A".repeat(sizeBytes));
     }
 
     /**
@@ -960,6 +989,21 @@ public class BaseSteps {
         if (!"-".equals(expectedFragment)) {
             responseShouldContainFieldValue(expectedFragment);
         }
+    }
+
+    /** Asserts one exact XML error node; selecting no node or multiple nodes is a failure. */
+    @Then("The XML error response at XPath {string} should be {string}")
+    public void theXmlErrorResponseAtXPathShouldBe(String xpath, String expectedValue) throws Exception {
+
+        xpath = Utils.resolveContextPlaceholders(xpath);
+        expectedValue = Utils.resolveContextPlaceholders(expectedValue);
+        HttpResponse response = (HttpResponse) TestContext.get("httpResponse");
+        Assert.assertTrue(response != null && (response.getResponseCode() < 200 || response.getResponseCode() >= 300)
+                        && response.getData() != null && !response.getData().isBlank(),
+                "Expected a non-2xx response with an XML error body for XPath '" + xpath + "'");
+        java.util.List<String> values = Utils.getNodeTextsByXPath(response.getData(), xpath);
+        Assert.assertEquals(values.size(), 1, "Expected exactly one XML error node at '" + xpath + "'");
+        Assert.assertEquals(values.get(0), expectedValue, "XML error node at '" + xpath + "'");
     }
 
     /**
@@ -1410,6 +1454,8 @@ public class BaseSteps {
     @Then("The response array field {string} should have exactly {int} entries")
     public void theResponseArrayFieldShouldHaveExactly(String fieldName, int expectedCount) throws IOException {
 
+        // {{contextKey}} placeholders in the path are resolved, as in its sibling "should be exactly the list".
+        fieldName = Utils.resolveContextPlaceholders(fieldName);
         HttpResponse response = (HttpResponse) TestContext.get("httpResponse");
         Assert.assertTrue(response != null && response.getResponseCode() >= 200 && response.getResponseCode() < 300
                         && response.getData() != null && !response.getData().isBlank(),
@@ -1569,6 +1615,12 @@ public class BaseSteps {
     public void iCopyContextValueTo(String fromKey, String toKey) {
         Object value = TestContext.resolve(fromKey);
         TestContext.set(Utils.normalizeContextKey(toKey), value);
+    }
+
+    /** Serializes a structured context value into an independent JSON string for explicit payload edits. */
+    @When("I serialize context value {string} as JSON into {string}")
+    public void iSerializeContextValueAsJson(String fromKey, String toKey) {
+        TestContext.set(Utils.normalizeContextKey(toKey), JSONObject.valueToString(TestContext.resolve(fromKey)));
     }
 
     /**

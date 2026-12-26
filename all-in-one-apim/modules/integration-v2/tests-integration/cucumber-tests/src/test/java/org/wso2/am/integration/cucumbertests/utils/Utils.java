@@ -1514,8 +1514,18 @@ public class Utils {
 
     /** Publisher REST API — export an API as an archive (GET, returns a zip). */
     public static String getApiExportURL(String baseUrl, String apiId, String format) {
-        return baseUrl + Constants.DEFAULT_APIM_API_DEPLOYER + "apis/export?apiId="
-                + URLEncoder.encode(apiId, StandardCharsets.UTF_8) + "&format="
+        return getResourceExportURL(baseUrl, "apis", apiId, format);
+    }
+
+    /** Publisher REST — export an API or MCP server using its resource-specific identifier parameter. */
+    public static String getResourceExportURL(String baseUrl, String resourceType, String id, String format) {
+        String idParameter = switch (resourceType) {
+            case "apis" -> "apiId";
+            case "mcp-servers" -> "mcpServerId";
+            default -> throw new IllegalArgumentException("Unsupported export resource: " + resourceType);
+        };
+        return baseUrl + Constants.DEFAULT_APIM_API_DEPLOYER + resourceType + "/export?" + idParameter + "="
+                + URLEncoder.encode(id, StandardCharsets.UTF_8) + "&format="
                 + URLEncoder.encode(format, StandardCharsets.UTF_8);
     }
 
@@ -1647,6 +1657,11 @@ public class Utils {
     /** Admin REST API — AI service providers (list/create). */
     public static String getAIServiceProvidersURL(String baseUrl) {
         return baseUrl + Constants.DEFAULT_APIM_ADMIN + "ai-service-providers";
+    }
+
+    /** Publisher REST API — AI service providers of the caller's organization (list). */
+    public static String getPublisherAIServiceProvidersURL(String baseUrl) {
+        return baseUrl + Constants.DEFAULT_APIM_API_DEPLOYER + "ai-service-providers";
     }
 
     /** Admin REST API — a single AI service provider by id (get/update/delete). */
@@ -1868,6 +1883,46 @@ public class Utils {
     /** Publisher REST API — AsyncAPI definition import (multipart {@code file} + {@code additionalProperties}). */
     public static String getImportAsyncApiURL(String baseUrl) {
         return baseUrl + Constants.DEFAULT_APIM_API_DEPLOYER + "apis/import-asyncapi";
+    }
+
+    /** Publisher REST API — an API's AsyncAPI definition (GET to read, multipart PUT {@code file} to replace). */
+    public static String getAsyncApiDefinitionURL(String baseUrl, String apiId) {
+        return baseUrl + Constants.DEFAULT_APIM_API_DEPLOYER + "apis/" + apiId + "/asyncapi";
+    }
+
+    /** Publisher REST API — create an API from a service catalog entry (POST, JSON body). */
+    public static String getImportServiceURL(String baseUrl, String serviceKey) {
+        return baseUrl + Constants.DEFAULT_APIM_API_DEPLOYER + "apis/import-service?serviceKey="
+                + URLEncoder.encode(serviceKey, StandardCharsets.UTF_8);
+    }
+
+    /** Publisher REST API — reimport an API's definition from its service catalog entry (PUT, no body). */
+    public static String getReimportServiceURL(String baseUrl, String apiId) {
+        return baseUrl + Constants.DEFAULT_APIM_API_DEPLOYER + "apis/" + apiId + "/reimport-service";
+    }
+
+    /**
+     * Publisher REST API — import an API project archive, optionally overwriting the existing API. The importing user
+     * becomes the provider ({@code preserveProvider=false}), so one project works for any actor and tenant.
+     */
+    public static String getApiArchiveImportURL(String baseUrl, boolean overwrite) {
+        return getApiArchiveImportURL(baseUrl) + "?overwrite=" + overwrite + "&preserveProvider=false";
+    }
+
+    /**
+     * Resident key manager scope endpoint ({@code GET /api/identity/oauth2/v1.0/scopes/name/{name}}), tenant-qualified
+     * with {@code /t/<domain>} for a non-super tenant. Returns the scope as REGISTERED in the key manager, i.e. the
+     * role bindings the token endpoint enforces.
+     */
+    public static String getKeyManagerScopeURL(String baseUrl, String tenantDomain, String scopeName) {
+        String tenantPrefix = Constants.SUPER_TENANT_DOMAIN.equals(tenantDomain) ? "" : "t/" + tenantDomain + "/";
+        return baseUrl + tenantPrefix + "api/identity/oauth2/v1.0/scopes/name/"
+                + URLEncoder.encode(scopeName, StandardCharsets.UTF_8);
+    }
+
+    /** Publisher REST API — AsyncAPI definition validation (multipart file / url). */
+    public static String getValidateAsyncApiURL(String baseUrl) {
+        return baseUrl + Constants.DEFAULT_APIM_API_DEPLOYER + "apis/validate-asyncapi";
     }
 
     /** Publisher REST API — OpenAPI definition validation (multipart file / url). */
@@ -2366,6 +2421,16 @@ public class Utils {
      * @return the input string with all placeholders resolved using values from {@link TestContext}
      */
     public static String resolveContextPlaceholders(String input) {
+        return resolveContextPlaceholders(input, java.util.function.UnaryOperator.identity());
+    }
+
+    /** Resolves context placeholders in XML, escaping each substituted value. */
+    public static String resolveXmlContextPlaceholders(String input) {
+        return resolveContextPlaceholders(input, Utils::escapeXml);
+    }
+
+    private static String resolveContextPlaceholders(String input,
+                                                    java.util.function.UnaryOperator<String> transform) {
         if (input == null) {
             return null;
         }
@@ -2381,7 +2446,7 @@ public class Utils {
                 throw new IllegalStateException("No value found in TestContext for key: " + contextKey);
             }
 
-            matcher.appendReplacement(resolved, Matcher.quoteReplacement(String.valueOf(value)));
+            matcher.appendReplacement(resolved, Matcher.quoteReplacement(transform.apply(String.valueOf(value))));
         }
 
         matcher.appendTail(resolved);

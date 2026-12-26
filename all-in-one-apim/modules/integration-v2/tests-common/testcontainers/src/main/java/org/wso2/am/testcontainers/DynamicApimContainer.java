@@ -130,8 +130,8 @@ public class DynamicApimContainer extends GenericContainer<DynamicApimContainer>
 
         withEnv(JVM_MEM_OPTS, SERVER_HEAP_OPTS);
 
-        // Add host.docker.internal mapping for Linux compatibility (needed for accessing host services)
-        withExtraHost("host.docker.internal", "host-gateway");
+        // host.docker.internal reaches services on the test machine (target from -Ddocker.extra.hosts)
+        withExtraHost(HostDockerInternal.ALIAS, HostDockerInternal.target());
 
         // The docker network is assigned by the CALLER: BlockLifecycleListener creates one private network per
         // block and joins APIM plus that block's IS/Solace to it, so the wso2am / wso2is / apimforsolace aliases
@@ -573,6 +573,21 @@ public class DynamicApimContainer extends GenericContainer<DynamicApimContainer>
     public String readTrafficManagerLogFile(String fileName) {
         // The all-in-one distribution publishes and consumes throttle events in the same Carbon JVM.
         return readContainerFile(getContainerLogFilePath(fileName));
+    }
+
+    @Override
+    public ContainerLogHistory.Snapshot readGatewayLogHistory(String fileName) {
+        return ContainerLogHistory.read(this, Constants.APIM_CONTAINER_USER_HOME + "/" + requireServerName(), fileName);
+    }
+
+    @Override
+    public ContainerLogHistory.Snapshot readControlPlaneLogHistory(String fileName) {
+        return readGatewayLogHistory(fileName);
+    }
+
+    @Override
+    public ContainerLogHistory.Snapshot readTrafficManagerLogHistory(String fileName) {
+        return readGatewayLogHistory(fileName);
     }
 
     /**

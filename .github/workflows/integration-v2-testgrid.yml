@@ -32,20 +32,20 @@ jobs:
       - name: Fix host entry
         run: sudo sh -c 'echo "127.0.0.1 $(hostname)" >> /etc/hosts'
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       # Suite registration parity includes block order, provisioning and declared topology omissions.
       - name: Verify integration-v2 suite alignment
         working-directory: all-in-one-apim/modules/integration-v2
         run: python3 docs/devs/suite_alignment.py
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           java-version: '21'
           distribution: temurin
       - name: Set up Maven
         uses: ./.github/actions/setup-maven
       - name: Cache Maven repository
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.m2/repository
           key: m2-v2-hosted-db-${{ github.run_id }}
@@ -88,7 +88,7 @@ jobs:
           tar -C all-in-one-apim/modules/integration-v2/tests-common/testcontainers/target \
             -czf "$RUNNER_TEMP/v2-hosted-db-assets/is7-staging.tar.gz" is7
       - name: Upload built images and test inputs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: v2-hosted-db-assets
           path: ${{ runner.temp }}/v2-hosted-db-assets/
@@ -108,22 +108,22 @@ jobs:
       - name: Fix host entry
         run: sudo sh -c 'echo "127.0.0.1 $(hostname)" >> /etc/hosts'
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           java-version: '21'
           distribution: temurin
       - name: Set up Maven
         uses: ./.github/actions/setup-maven
       - name: Restore Maven repository
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.m2/repository
           key: m2-v2-hosted-db-${{ github.run_id }}
           restore-keys: ${{ runner.os }}-m2
       - name: Download built images and test inputs
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: v2-hosted-db-assets
           path: ${{ runner.temp }}/v2-hosted-db-assets
@@ -143,6 +143,32 @@ jobs:
           BROWSER_MEMORY_LIMIT_BYTES: 2684354560
           BROWSER_SWAP_LIMIT_BYTES: 0
         run: sudo bash all-in-one-apim/modules/integration-v2/tests-integration/cucumber-tests/src/test/resources/browser-cgroup/setup-browser-cgroup.sh "$BROWSER_CGROUP_PATH" "$BROWSER_MEMORY_LIMIT_BYTES" "$BROWSER_SWAP_LIMIT_BYTES"
+      # The browser network wrapper keeps Playwright's pipe descriptors across sudo (sudo -C with a closefrom_override
+      # rule). sudo-rs, the default sudo from Ubuntu 25.10, supports neither, so classic sudo and visudo are selected
+      # where the image offers both. Images without sudo alternatives already use classic sudo.
+      - name: Select classic sudo
+        run: |
+          if update-alternatives --list sudo > /dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y sudo
+            for tool in sudo visudo; do
+              if update-alternatives --list "$tool" > /dev/null 2>&1; then
+                classic=$(update-alternatives --list "$tool" | grep -v -e cargo -e sudo-rs | head -1)
+                if [ -z "$classic" ]; then
+                  echo "::error::no classic $tool alternative: $(update-alternatives --list "$tool" | tr '\n' ' ')"
+                  exit 1
+                fi
+                sudo update-alternatives --set "$tool" "$classic"
+              fi
+            done
+          fi
+          sudo --version | head -1
+          sudo visudo --version | head -1
+          if ! sudo --version | head -1 | grep -q '^Sudo version' \
+              || ! sudo visudo --version | head -1 | grep -q '^visudo version'; then
+            echo "::error::the active sudo or visudo is not classic sudo"
+            exit 1
+          fi
       - name: Configure browser network isolation
         run: |
           sudo apt-get update
@@ -414,20 +440,30 @@ jobs:
           fi
       - name: Archive test reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: integration-v2-hosted-db-reports-${{ github.run_attempt }}
           path: |
             all-in-one-apim/modules/integration-v2/tests-integration/cucumber-tests/target/surefire-reports/**
+            all-in-one-apim/modules/integration-v2/tests-integration/cucumber-tests/target/block-timeline.json
             all-in-one-apim/modules/integration-v2/tests-integration/cucumber-tests/target/cucumber-report/**
             all-in-one-apim/modules/integration-v2/tests-integration/cucumber-tests/target/logs/**
             ${{ runner.temp }}/hosted-database.log
           if-no-files-found: warn
       - name: Publish v2 test report
         if: always()
-        uses: malinthaprasan/action-surefire-report@v1
+        uses: ScalableCapital/action-surefire-report@v2
         env:
           NODE_OPTIONS: --max-old-space-size=8192
         with:
           report_paths: 'all-in-one-apim/modules/integration-v2/tests-integration/cucumber-tests/target/surefire-reports/TEST-*.xml'
+          report_mode: check-run
+          fail_on_test_failures: false
+          fail_if_no_tests: true
           check_name: 'integration-v2 hosted database results'
+      # The execution map is best effort, including jobs whose test JVM did not finish.
+      - name: Summarize v2 suite execution
+        if: always()
+        continue-on-error: true
+        working-directory: all-in-one-apim/modules/integration-v2
+        run: python3 docs/devs/render_block_timeline.py
